@@ -123,20 +123,6 @@ function matchProjectCatalog(
   return best;
 }
 
-function matchProjectByFolder(
-  folder: string,
-  catalog: readonly ProjectCatalogEntry[],
-): ProjectCatalogEntry | null {
-  if (folder.length === 0 || folder === UNKNOWN_PROJECT_LABEL) return null;
-  if (ENV_ID_RE.test(folder)) return null;
-  const hits = catalog.filter((project) => {
-    if (project.kind !== "standard") return false;
-    if (project.name === folder) return true;
-    return project.paths.some((path) => NodePath.basename(path) === folder);
-  });
-  return hits.length === 1 ? hits[0] : null;
-}
-
 function addProjectTotals(target: ProjectTotals, row: ProjectTotals): void {
   target.costUsd += row.costUsd;
   target.totalTokens += row.totalTokens;
@@ -185,22 +171,18 @@ export function applyProjectCatalog(
       continue;
     }
 
-    const folder = fallbackProjectName(row.projectPath);
-    const match =
-      matchProjectCatalog(row.projectPath, catalog) ??
-      matchProjectByFolder(folder, catalog);
-    const existing = merged.get(folder);
+    const projectPath = normalizeProjectPath(row.projectPath);
+    const folder = fallbackProjectName(projectPath);
+    const match = matchProjectCatalog(projectPath, catalog);
+    const key = match ? `project:${match.id}` : `path:${projectPath}`;
+    const existing = merged.get(key);
     if (existing) {
       addProjectTotals(existing, row);
-      if (match) {
-        existing.project = match.name;
-        existing.projectPath = match.paths[0] ?? existing.projectPath;
-      }
       continue;
     }
-    merged.set(folder, {
+    merged.set(key, {
       project: match?.name ?? folder,
-      projectPath: match ? (match.paths[0] ?? row.projectPath) : row.projectPath,
+      projectPath: match?.paths[0] ?? projectPath,
       threadId: null,
       costUsd: row.costUsd,
       totalTokens: row.totalTokens,

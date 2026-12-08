@@ -1,16 +1,14 @@
 ## What you get
 
 Compare usage from Claude Code, Codex, Hermes Agent, OpenCode, Pi and optional
-Cursor in the Usage sidebar panel. Switch between 7, 30 and 90 days, inspect
-daily cost or token charts, and break totals down by model, project or day.
+Cursor in the Usage sidebar panel. Choose a date range, compare it with the
+previous period, or export CSV. Select a day to see its models and projects.
 
 ## Cost meaning
 
-Costs are API-equivalent estimates where a source does not report them.
-They are not subscription invoices. OpenCode uses its recorded cost, including
-zero for free or included models. Cursor reports account-level usage and cannot
-attribute it to projects. The dashboard distinguishes provider-reported,
-model-priced and unpriced usage.
+The dashboard shows recorded costs, estimates and unpriced tokens. Estimates
+use API rates. OpenCode uses its recorded cost, including zero for free or
+included models. Cursor usage is account-level.
 
 ## Data and requirements
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   DailyTotals,
   UsageChartMetric,
@@ -7,12 +7,15 @@ import type {
 import { formatDayShort, formatTokens, formatUsd } from "../../lib/format";
 import { PROVIDER_COLOR, PROVIDER_LABEL, ProviderMark } from "./providers";
 
-const VIEW_WIDTH = 960;
-const VIEW_HEIGHT = 260;
+const VIEW_HEIGHT = 180;
 const PLOT_LEFT = 72;
 const PLOT_RIGHT = 16;
 const PLOT_TOP = 8;
 const PLOT_BOTTOM = 28;
+
+const compactUsd = new Intl.NumberFormat("en-US", {
+  style: "currency", currency: "USD", notation: "compact", maximumFractionDigits: 2,
+});
 
 interface Point {
   x: number;
@@ -121,13 +124,31 @@ export function UsageProviderChart({
   daily,
   metric,
   providers,
+  selectedDay,
+  onSelect,
 }: {
   days: readonly string[];
   daily: readonly DailyTotals[];
   metric: UsageChartMetric;
   providers: readonly UsageProviderKind[];
+  selectedDay: string;
+  onSelect?: (day: string) => void;
 }) {
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const container = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(640);
+  useEffect(() => {
+    const element = container.current;
+    if (!element) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry?.contentRect.width) setWidth(Math.max(220, Math.round(entry.contentRect.width)));
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const selectedIndex = days.indexOf(selectedDay);
+  const activeIndex = hoverIndex ?? selectedIndex;
+  const xFor = (index: number) => PLOT_LEFT + (days.length <= 1 ? 0.5 : index / (days.length - 1)) * plotWidth;
 
   useEffect(() => {
     setHoverIndex(null);
@@ -139,7 +160,7 @@ export function UsageProviderChart({
     return map;
   }, [daily]);
 
-  const plotWidth = VIEW_WIDTH - PLOT_LEFT - PLOT_RIGHT;
+  const plotWidth = width - PLOT_LEFT - PLOT_RIGHT;
   const plotHeight = VIEW_HEIGHT - PLOT_TOP - PLOT_BOTTOM;
 
   const series = useMemo(() => {
@@ -193,13 +214,13 @@ export function UsageProviderChart({
       : [0, Math.floor((days.length - 1) / 2), days.length - 1];
 
   return (
-    <div className="relative w-full">
+    <div ref={container} className="relative w-full">
       <svg
-        viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
-        className="h-56 w-full text-muted-foreground"
+        viewBox={`0 0 ${width} ${VIEW_HEIGHT}`}
+        className="block h-[180px] w-full text-muted-foreground"
         role="img"
         aria-label={`Daily ${metric === "cost" ? "cost" : "tokens"} chart`}
-        onMouseLeave={() => setHoverIndex(null)}
+        onPointerLeave={() => setHoverIndex(null)}
       >
         {series.scale.ticks.map((tick) => {
           const y =
@@ -210,7 +231,7 @@ export function UsageProviderChart({
             <g key={tick}>
               <line
                 x1={PLOT_LEFT}
-                x2={VIEW_WIDTH - PLOT_RIGHT}
+                x2={width - PLOT_RIGHT}
                 y1={y}
                 y2={y}
                 stroke="currentColor"
@@ -222,7 +243,7 @@ export function UsageProviderChart({
                 textAnchor="end"
                 className="fill-current text-[10px]"
               >
-                {metric === "cost" ? formatUsd(tick) : formatTokens(tick)}
+                {metric === "cost" ? compactUsd.format(tick) : formatTokens(tick)}
               </text>
             </g>
           );
@@ -240,42 +261,24 @@ export function UsageProviderChart({
           </g>
         ))}
 
+        {activeIndex >= 0 && (
+          <line x1={xFor(activeIndex)} x2={xFor(activeIndex)}
+            y1={PLOT_TOP} y2={PLOT_TOP + plotHeight}
+            stroke="currentColor" strokeOpacity={0.45} pointerEvents="none" />
+        )}
+
         {days.map((day, index) => {
-          const x =
-            days.length <= 1
-              ? PLOT_LEFT + plotWidth / 2
-              : PLOT_LEFT + (index / (days.length - 1)) * plotWidth;
+          const left = index === 0 ? PLOT_LEFT : (xFor(index - 1) + xFor(index)) / 2;
+          const right = index === days.length - 1 ? width - PLOT_RIGHT :
+            (xFor(index) + xFor(index + 1)) / 2;
           return (
-            <rect
-              key={day}
-              x={x - plotWidth / Math.max(days.length, 1) / 2}
-              y={PLOT_TOP}
-              width={Math.max(plotWidth / Math.max(days.length, 1), 8)}
-              height={plotHeight}
-              fill="transparent"
-              onMouseEnter={() => setHoverIndex(index)}
-            />
+            <rect key={day} x={left} y={PLOT_TOP} width={right - left}
+              height={plotHeight} fill="transparent"
+              className={onSelect ? "cursor-pointer" : undefined}
+              onPointerEnter={(event) => { if (event.pointerType === "mouse") setHoverIndex(index); }}
+              onClick={onSelect ? () => onSelect(day) : undefined} />
           );
         })}
-
-        {hoverIndex !== null ? (
-          <line
-            x1={
-              days.length <= 1
-                ? PLOT_LEFT + plotWidth / 2
-                : PLOT_LEFT + (hoverIndex / (days.length - 1)) * plotWidth
-            }
-            x2={
-              days.length <= 1
-                ? PLOT_LEFT + plotWidth / 2
-                : PLOT_LEFT + (hoverIndex / (days.length - 1)) * plotWidth
-            }
-            y1={PLOT_TOP}
-            y2={PLOT_TOP + plotHeight}
-            stroke="currentColor"
-            strokeOpacity={0.35}
-          />
-        ) : null}
 
         {labelIndexes.map((index) => {
           const day = days[index];
@@ -289,8 +292,9 @@ export function UsageProviderChart({
               key={`label-${day}`}
               x={x}
               y={VIEW_HEIGHT - 8}
-              textAnchor="middle"
-              className="fill-current text-[10px] uppercase tracking-wide"
+              textAnchor={days.length === 1 ? "middle" : index === 0 ? "start" :
+                index === days.length - 1 ? "end" : "middle"}
+              className="fill-current text-[10px]"
             >
               {formatDayShort(day)}
             </text>
@@ -299,7 +303,7 @@ export function UsageProviderChart({
       </svg>
 
       {hoverIndex !== null && series.columns[hoverIndex] ? (
-        <div className="pointer-events-none absolute top-2 right-2 rounded-md border border-border bg-background/95 px-3 py-2 text-xs shadow-sm backdrop-blur">
+        <div className="pointer-events-none absolute top-2 right-2 rounded-md border border-border bg-background px-3 py-2 text-xs shadow-sm">
           <div className="mb-1 font-medium text-foreground">
             {formatDayShort(series.columns[hoverIndex]!.day)}
           </div>

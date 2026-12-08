@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import * as NodeFS from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -8,12 +10,7 @@ import type { UsageProviderKind, UsageRecord, UsageSource } from "./types";
 export interface UsageDatabaseResult {
   records: UsageRecord[];
   source: UsageSource;
-  file: {
-    path: string;
-    size: number;
-    mtimeMs: number;
-    ctimeMs: number;
-  } | null;
+  fingerprint: string;
 }
 
 /** Just the columns needed to resolve a session's working directory. */
@@ -81,18 +78,12 @@ function defaultOpenCodePath(): string {
   return NodePath.join(dataHome, "opencode", "opencode.db");
 }
 
-async function statDatabase(path: string): Promise<UsageDatabaseResult["file"]> {
+async function databaseExists(path: string): Promise<boolean> {
   try {
-    const stats = await NodeFS.stat(path);
-    if (!stats.isFile()) return null;
-    return {
-      path,
-      size: stats.size,
-      mtimeMs: stats.mtimeMs,
-      ctimeMs: stats.ctimeMs,
-    };
-  } catch {
-    return null;
+    return (await NodeFS.stat(path)).isFile();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
   }
 }
 
@@ -100,38 +91,45 @@ function sourceResult(
   provider: UsageProviderKind,
   path: string,
   records: UsageRecord[],
-  file: UsageDatabaseResult["file"],
+  status: UsageSource["status"],
   message: string | null = null,
 ): UsageDatabaseResult {
-  return {
-    records,
-    file,
-    source: {
-      provider,
-      path,
-      status: file === null ? "missing" : message === null ? "ok" : "failed",
-      scannedFiles: file === null || message !== null ? 0 : 1,
-      skippedFiles: message === null ? 0 : 1,
-      distinctSessions: new Set(records.map((record) => record.sessionId)).size,
-      message,
-    },
+  const source: UsageSource = {
+    provider,
+    path,
+    status,
+    scannedFiles: status === "ok" ? 1 : 0,
+    skippedFiles: status === "failed" ? 1 : 0,
+    distinctSessions: new Set(records.map((record) => record.sessionId)).size,
+    message,
   };
+  // The committed rows can change while the SQLite main file is unchanged
+  // (WAL mode). Hash the data actually used by the summary.
+  const hash = createHash("sha256").update(JSON.stringify(source));
+  for (const record of records) hash.update(JSON.stringify(record));
+  return { records, source, fingerprint: hash.digest("hex") };
 }
 
-async function queryRows<T extends object>(
+async function readDatabase<T>(
   databasePath: string,
-  sql: string,
-  ...parameters: Array<string | number>
-): Promise<T[]> {
-  // Keep node:sqlite optional at module load time for older bb hosts.
+  read: (database: DatabaseSync) => T,
+): Promise<T> {
   const { DatabaseSync } = await import("node:sqlite");
   const database = new DatabaseSync(databasePath, { readOnly: true });
   try {
-    database.exec("PRAGMA busy_timeout = 1000");
-    return database.prepare(sql).all(...parameters) as T[];
+    database.exec("PRAGMA busy_timeout = 1000; BEGIN");
+    return read(database);
   } finally {
     database.close();
   }
+}
+
+function queryRows<T extends object>(
+  database: DatabaseSync,
+  sql: string,
+  ...parameters: Array<string | number>
+): T[] {
+  return database.prepare(sql).all(...parameters) as T[];
 }
 
 function safeDatabaseMessage(provider: string, error: unknown): string {
@@ -179,10 +177,10 @@ function directoryOfSession(row: HermesDirectoryRow): string {
   }
 }
 
-async function resolveHermesDirectories(
-  databasePath: string,
+function resolveHermesDirectories(
+  database: DatabaseSync,
   rows: readonly HermesRow[],
-): Promise<Map<string, string>> {
+): Map<string, string> {
   const known = new Map<string, HermesDirectoryRow>();
   for (const row of rows) known.set(stringValue(row.id), row);
 
@@ -199,8 +197,8 @@ async function resolveHermesDirectories(
     if (missing.length === 0) break;
     let found = 0;
     for (const chunk of chunked(missing, SQL_PARAMETER_CHUNK)) {
-      const parents = await queryRows<HermesDirectoryRow>(
-        databasePath,
+      const parents = queryRows<HermesDirectoryRow>(
+        database,
         `SELECT id, cwd, model_config, parent_session_id
            FROM sessions
           WHERE id IN (${chunk.map(() => "?").join(",")})`,
@@ -241,23 +239,24 @@ export async function readHermesUsage(options: {
   databasePath?: string;
 }): Promise<UsageDatabaseResult> {
   const databasePath = options.databasePath?.trim() || defaultHermesPath();
-  const file = await statDatabase(databasePath);
-  if (file === null) return sourceResult("hermes", databasePath, [], null);
-
   try {
-    const rows = await queryRows<HermesRow>(
-      databasePath,
-      `SELECT id, model, started_at, cwd, model_config, parent_session_id,
-              input_tokens, output_tokens, cache_read_tokens,
-              cache_write_tokens, reasoning_tokens,
-              actual_cost_usd, estimated_cost_usd, cost_status,
-              billing_provider
-         FROM sessions
-        WHERE started_at >= ? AND started_at <= ?`,
-      localDayStartMs(options.sinceDay, options.timeZone) / 1_000,
-      localDayEndMs(options.untilDay, options.timeZone) / 1_000,
-    );
-    const directories = await resolveHermesDirectories(databasePath, rows);
+    if (!(await databaseExists(databasePath))) return sourceResult("hermes", databasePath, [], "missing");
+    const { rows, directories } = await readDatabase(databasePath, (database) => {
+      const rows = queryRows<HermesRow>(
+        database,
+        `SELECT id, model, started_at, cwd, model_config, parent_session_id,
+                input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, reasoning_tokens,
+                actual_cost_usd, estimated_cost_usd, cost_status,
+                billing_provider
+           FROM sessions
+          WHERE started_at BETWEEN ? AND ?
+          ORDER BY id`,
+        localDayStartMs(options.sinceDay, options.timeZone) / 1_000,
+        localDayEndMs(options.untilDay, options.timeZone) / 1_000,
+      );
+      return { rows, directories: resolveHermesDirectories(database, rows) };
+    });
     const records = rows.map((row): UsageRecord => {
       const model = stringValue(row.model) || "unknown";
       const billingProvider = stringValue(row.billing_provider);
@@ -282,17 +281,18 @@ export async function readHermesUsage(options: {
             outputTokens,
           ),
         },
-        reportedCostUsd: actual ?? estimated ?? (included ? 0 : null),
+        reportedCostUsd: included ? 0 : actual,
+        estimatedCostUsd: estimated,
         dedupeKey: stringValue(row.id) || null,
       };
     });
-    return sourceResult("hermes", databasePath, records, file);
+    return sourceResult("hermes", databasePath, records, "ok", "Usage by session start.");
   } catch (error) {
     return sourceResult(
       "hermes",
       databasePath,
       [],
-      file,
+      "failed",
       safeDatabaseMessage("Hermes", error),
     );
   }
@@ -311,6 +311,26 @@ function openCodeModel(value: unknown): string {
   }
 }
 
+const OPEN_CODE_USAGE_MESSAGE = `
+  CASE WHEN json_valid(message.data) THEN
+    json_extract(message.data, '$.role') = 'assistant'
+    AND json_type(message.data, '$.tokens') = 'object'
+  ELSE 0 END`;
+
+const OPEN_CODE_USAGE_COLUMNS = {
+  cost: "$.cost",
+  tokens_input: "$.tokens.input",
+  tokens_output: "$.tokens.output",
+  tokens_reasoning: "$.tokens.reasoning",
+  tokens_cache_read: "$.tokens.cache.read",
+  tokens_cache_write: "$.tokens.cache.write",
+} as const;
+const openCodeUsageColumns = Object.keys(OPEN_CODE_USAGE_COLUMNS) as Array<keyof typeof OPEN_CODE_USAGE_COLUMNS>;
+
+interface OpenCodeMessageRow extends OpenCodeRow {
+  message_id: string;
+}
+
 export async function readOpenCodeUsage(options: {
   sinceDay: string;
   untilDay: string;
@@ -318,22 +338,52 @@ export async function readOpenCodeUsage(options: {
   databasePath?: string;
 }): Promise<UsageDatabaseResult> {
   const databasePath = options.databasePath?.trim() || defaultOpenCodePath();
-  const file = await statDatabase(databasePath);
-  if (file === null) return sourceResult("opencode", databasePath, [], null);
-
+  const start = localDayStartMs(options.sinceDay, options.timeZone);
+  const end = localDayEndMs(options.untilDay, options.timeZone);
   try {
-    const rows = await queryRows<OpenCodeRow>(
-      databasePath,
-      `SELECT id, model, directory, cost,
-              tokens_input, tokens_output, tokens_reasoning,
-              tokens_cache_read, tokens_cache_write, time_created
-         FROM session
-        WHERE time_created >= ? AND time_created <= ?`,
-      localDayStartMs(options.sinceDay, options.timeZone),
-      localDayEndMs(options.untilDay, options.timeZone),
-    );
-    const records = rows.map((row): UsageRecord => {
-      const outputTokens = finiteNonNegative(row.tokens_output);
+    if (!(await databaseExists(databasePath))) return sourceResult("opencode", databasePath, [], "missing");
+    const { events, sessions } = await readDatabase(databasePath, (database) => {
+      const hasMessages = database.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'message'",
+      ).get();
+      const eventFields = openCodeUsageColumns.map((column) =>
+        `json_extract(message.data, '${OPEN_CODE_USAGE_COLUMNS[column]}') AS ${column}`).join(", ");
+      const events = hasMessages ? queryRows<OpenCodeMessageRow>(
+        database,
+        `SELECT session.id, session.directory, message.id AS message_id,
+                coalesce(json_extract(message.data, '$.providerID') || '/' ||
+                         json_extract(message.data, '$.modelID'), session.model) AS model,
+                ${eventFields}, message.time_created
+           FROM message JOIN session ON session.id = message.session_id
+          WHERE message.time_created BETWEEN ? AND ? AND ${OPEN_CODE_USAGE_MESSAGE}
+          ORDER BY message.id`,
+        start,
+        end,
+      ) : [];
+      // Preserve usage totals from older sessions and from removed messages.
+      // Compare against all surviving messages in the session, across days.
+      const sessionFields = openCodeUsageColumns.map((column) => hasMessages
+        ? `max(0, coalesce(session.${column}, 0) -
+            coalesce(sum(json_extract(message.data, '${OPEN_CODE_USAGE_COLUMNS[column]}')), 0)) AS ${column}`
+        : `session.${column}`).join(", ");
+      const sessions = queryRows<OpenCodeRow>(
+        database,
+        `SELECT session.id, session.model, session.directory, session.time_created, ${sessionFields}
+           FROM session
+          ${hasMessages ? `LEFT JOIN message ON message.session_id = session.id AND ${OPEN_CODE_USAGE_MESSAGE}` : ""}
+          WHERE session.time_created BETWEEN ? AND ?
+          ${hasMessages ? "GROUP BY session.id" : ""}
+          ORDER BY session.id`,
+        start,
+        end,
+      ).filter((row) => openCodeUsageColumns.some((column) =>
+        finiteNonNegative(row[column]) > (column === "cost" ? 1e-9 : 0)));
+      return { events, sessions };
+    });
+    const records = [...events, ...sessions].filter((row) =>
+      openCodeUsageColumns.some((column) => finiteNonNegative(row[column]) > 0),
+    ).map((row): UsageRecord => {
+      const reasoningTokens = finiteNonNegative(row.tokens_reasoning);
       return {
         provider: "opencode",
         timestampMs: finiteNonNegative(row.time_created),
@@ -344,26 +394,16 @@ export async function readOpenCodeUsage(options: {
           uncachedInputTokens: finiteNonNegative(row.tokens_input),
           cachedInputTokens: finiteNonNegative(row.tokens_cache_read),
           cacheCreationTokens: finiteNonNegative(row.tokens_cache_write),
-          outputTokens,
-          reasoningTokens: Math.min(
-            finiteNonNegative(row.tokens_reasoning),
-            outputTokens,
-          ),
+          outputTokens: finiteNonNegative(row.tokens_output) + reasoningTokens,
+          reasoningTokens,
         },
-        // OpenCode's aggregate is the provider-reported cost. Zero is meaningful
-        // for free and subscription-included models and must not be re-priced.
         reportedCostUsd: finiteCost(row.cost),
-        dedupeKey: stringValue(row.id) || null,
+        dedupeKey: "message_id" in row ? `message:${row.message_id}` : `session:${row.id}`,
       };
     });
-    return sourceResult("opencode", databasePath, records, file);
+    return sourceResult("opencode", databasePath, records, "ok",
+      sessions.length > 0 ? "Some usage is grouped by session start." : null);
   } catch (error) {
-    return sourceResult(
-      "opencode",
-      databasePath,
-      [],
-      file,
-      safeDatabaseMessage("OpenCode", error),
-    );
+    return sourceResult("opencode", databasePath, [], "failed", safeDatabaseMessage("OpenCode", error));
   }
 }

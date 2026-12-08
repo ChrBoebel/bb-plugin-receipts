@@ -18,7 +18,6 @@ import {
   inferProjectPathFromTranscriptPath,
 } from "./projects";
 import {
-  cacheSavingsUsd,
   isIgnoredUsageModel,
   LITELLM_RATES_URL,
   parseRateTable,
@@ -102,6 +101,8 @@ export interface ReadSummaryOptions {
    * are re-read from disk.
    */
   force?: boolean;
+  refresh?: boolean;
+  provider?: UsageProviderKind;
   cursor?: CursorScanOptions;
 }
 
@@ -215,16 +216,13 @@ async function readTranscriptRecords(
         }
       }
 
+      if (!mightCarryUsage(line, provider)) continue;
       if (provider === "codex") {
-        if (!mightCarryUsage(line, provider) && !line.includes('"type"')) {
-          continue;
-        }
         const record = parseCodexLine(line, codexState);
         if (record) records.push(record);
         continue;
       }
 
-      if (!mightCarryUsage(line, provider)) continue;
       const record =
         provider === "claude"
           ? parseClaudeLine(line)
@@ -237,33 +235,49 @@ async function readTranscriptRecords(
   }
 }
 
-function dedupeWithinFile(records: readonly UsageRecord[]): UsageRecord[] {
-  const seen = new Set<string>();
-  const out: UsageRecord[] = [];
-  for (const record of records) {
-    if (record.dedupeKey === null) {
-      out.push(record);
-      continue;
-    }
-    if (seen.has(record.dedupeKey)) continue;
-    seen.add(record.dedupeKey);
-    out.push(record);
-  }
-  return out;
+function mergeClaudeSnapshots(previous: UsageRecord, current: UsageRecord): UsageRecord {
+  // Keep the first known attribution, and take usage from the most complete
+  // snapshot. Claude can emit the same response more than once as it streams.
+  const first =
+    current.timestampMs < previous.timestampMs ||
+    (current.timestampMs === previous.timestampMs && current.sessionId < previous.sessionId)
+      ? current
+      : previous;
+  const latest =
+    current.totals.outputTokens > previous.totals.outputTokens ||
+    (current.totals.outputTokens === previous.totals.outputTokens &&
+      current.timestampMs > previous.timestampMs)
+      ? current
+      : previous;
+  return {
+    ...latest,
+    timestampMs: first.timestampMs,
+    sessionId: first.sessionId,
+    projectPath: first.projectPath || latest.projectPath,
+    reportedCostUsd: latest.reportedCostUsd ?? previous.reportedCostUsd ?? current.reportedCostUsd,
+  };
 }
 
-function dedupeAcrossFiles(records: readonly UsageRecord[]): UsageRecord[] {
-  const seen = new Set<string>();
+function dedupeUsageRecords(records: readonly UsageRecord[]): UsageRecord[] {
+  const byKey = new Map<string, number>();
   const out: UsageRecord[] = [];
   for (const record of records) {
     if (record.dedupeKey === null) {
       out.push(record);
       continue;
     }
-    const key = `${record.provider}\0${record.sessionId}\0${record.dedupeKey}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(record);
+    // Forks can copy complete Claude requests into a different session.
+    // Partially identified records still need the session as a namespace.
+    const key = record.provider === "claude" && record.dedupeKey.startsWith("request:")
+      ? `claude\0${record.dedupeKey}`
+      : `${record.provider}\0${record.sessionId}\0${record.dedupeKey}`;
+    const index = byKey.get(key);
+    if (index === undefined) {
+      byKey.set(key, out.length);
+      out.push(record);
+    } else if (record.provider === "claude") {
+      out[index] = mergeClaudeSnapshots(out[index], record);
+    }
   }
   return out;
 }
@@ -322,6 +336,7 @@ export class UsageScanner {
   private readonly scanCachePath: string;
   private readonly baseCachePath: string;
   private baseScan: BaseScan | null = null;
+  private lastCheckAtMs = 0;
   private loadPromise: Promise<void> | null = null;
   /** Serialize reads so force/clear cannot race an in-flight walk. */
   private readChain: Promise<unknown> = Promise.resolve();
@@ -421,6 +436,7 @@ export class UsageScanner {
     this.fileCache = new Map();
     this.fileCacheDirty = false;
     this.baseScan = null;
+    this.lastCheckAtMs = 0;
     this.baseCacheDirty = false;
     await Promise.all([
       NodeFSP.unlink(this.scanCachePath).catch(() => undefined),
@@ -595,7 +611,7 @@ export class UsageScanner {
           failed = true;
           continue;
         }
-        fileRecords = dedupeWithinFile(parsed).filter(
+        fileRecords = dedupeUsageRecords(parsed).filter(
           (record) => !isIgnoredUsageModel(record.model),
         );
         this.fileCache.set(file.path, {
@@ -745,16 +761,19 @@ export class UsageScanner {
     stats: ScanStats;
   } {
     const buckets = base.buckets.filter(
-      (bucket) => bucket.day >= input.sinceDay && bucket.day <= input.untilDay,
+      (bucket) => bucket.day >= input.sinceDay && bucket.day <= input.untilDay &&
+        (!input.provider || bucket.provider === input.provider),
     );
     const sessionIds = new Set<string>();
     for (const [day, ids] of base.sessionsByDay) {
       if (day < input.sinceDay || day > input.untilDay) continue;
-      for (const id of ids) sessionIds.add(id);
+      for (const id of ids) {
+        if (!input.provider || id.startsWith(`${input.provider}\0`)) sessionIds.add(id);
+      }
     }
 
     const summary: UsageSummary = {
-      readAt: new Date().toISOString(),
+      readAt: new Date(Math.max(base.computedAtMs, this.lastCheckAtMs)).toISOString(),
       timeZone: input.timeZone,
       sinceDay: input.sinceDay,
       untilDay: input.untilDay,
@@ -819,13 +838,14 @@ export class UsageScanner {
     const ratesKey = this.ratesKey();
     const cover = this.coveringWindow(input);
     const base = this.baseScan;
-    const stale = !base || Date.now() - base.computedAtMs >= BASE_HOT_TTL_MS;
+    const stale = !base || Date.now() - Math.max(base.computedAtMs, this.lastCheckAtMs) >= BASE_HOT_TTL_MS;
 
     // Hot path: pure in-memory slice only while the base is fresh. After the
     // hot TTL, even 7/30 narrows must walk + fingerprint so new transcripts
     // are not stuck until a 90-day request or manual refresh.
     if (
       !input.force &&
+      !input.refresh &&
       base &&
       this.baseCovers(base, input, ratesKey) &&
       !stale
@@ -881,10 +901,9 @@ export class UsageScanner {
       ...claudeFiles.files,
       ...codexFiles.files,
       ...piFiles.files,
-      ...(hermes.file ? [hermes.file] : []),
-      ...(opencode.file ? [opencode.file] : []),
+
     ];
-    const fingerprint = fingerprintFiles(allFiles);
+    const fingerprint = [fingerprintFiles(allFiles), hermes.fingerprint, opencode.fingerprint].join(":");
 
     // Disk/memory base still valid — touch TTL, skip parse + re-aggregate.
     if (
@@ -893,7 +912,7 @@ export class UsageScanner {
       this.baseCovers(base, input, ratesKey) &&
       base.fingerprint === fingerprint
     ) {
-      base.computedAtMs = Date.now();
+      this.lastCheckAtMs = Date.now();
       this.log(
         `usage base fingerprint hit; slice ${input.sinceDay}..${input.untilDay} in ${Date.now() - started}ms (${allFiles.length} files)`,
       );
@@ -958,7 +977,7 @@ export class UsageScanner {
       codex.stats.filesParsed +
       pi.stats.filesParsed;
 
-    const allRecords = dedupeAcrossFiles([
+    const allRecords = dedupeUsageRecords([
       ...claude.records,
       ...codex.records,
       ...pi.records,
@@ -1025,10 +1044,7 @@ export class UsageScanner {
 /** Stable key over priced model rates — ignores fetch timestamps. */
 function rateTableKey(rates: RateTable): string {
   const parts = [...rates.entries()]
-    .map(
-      ([model, rate]) =>
-        `${model}:${rate.inputCostPerToken}:${rate.outputCostPerToken}:${rate.cacheReadCostPerToken}:${rate.cacheCreationCostPerToken}`,
-    )
+    .map(([model, rate]) => JSON.stringify([model, rate]))
     .sort();
   let hash = 2166136261;
   for (const part of parts) {
@@ -1064,14 +1080,9 @@ function aggregateBuckets(
         daySessions = new Set();
         sessionsByDay.set(day, daySessions);
       }
-      daySessions.add(record.sessionId);
+      daySessions.add(`${record.provider}\0${record.sessionId}`);
     }
-    const priced = priceUsage(
-      rates,
-      record.model,
-      record.totals,
-      record.reportedCostUsd,
-    );
+    const priced = priceUsage(rates, record);
     // A model/day can mix provider-reported, priced, and unpriced records.
     // Keep these buckets homogeneous so cost-quality shares count records
     // rather than inheriting the strongest source of a neighboring record.
@@ -1103,11 +1114,7 @@ function aggregateBuckets(
 
     entry.bucket.totals = addTotals(entry.bucket.totals, record.totals);
     entry.bucket.costUsd += priced.costUsd;
-    entry.bucket.cacheSavingsUsd += cacheSavingsUsd(
-      rates,
-      record.model,
-      record.totals,
-    );
+    entry.bucket.cacheSavingsUsd += priced.cacheSavingsUsd;
     entry.bucket.records += 1;
     if (priced.costSource === "unpriced") entry.bucket.unpricedRecords += 1;
     if (record.sessionId) entry.sessionIds.add(record.sessionId);
@@ -1139,7 +1146,9 @@ export function mergeSummary(summary: UsageSummary): MergedUsage {
   let reasoningTokens = 0;
   let records = 0;
   let cacheSavingsUsdTotal = 0;
-  let providerReportedRecords = 0;
+  let reportedUsd = 0;
+  let estimatedUsd = 0;
+  let unpricedTokens = 0;
   let unpricedRecords = 0;
 
   const providerAccumulator = new Map<
@@ -1183,7 +1192,11 @@ export function mergeSummary(summary: UsageSummary): MergedUsage {
     records += bucket.records;
     unpricedRecords += bucket.unpricedRecords;
     if (bucket.costSource === "providerReported") {
-      providerReportedRecords += bucket.records;
+      reportedUsd += bucket.costUsd;
+    } else if (bucket.costSource === "unpriced") {
+      unpricedTokens += tokens;
+    } else {
+      estimatedUsd += bucket.costUsd;
     }
 
     const provider = providerAccumulator.get(bucket.provider) ?? {
@@ -1312,13 +1325,10 @@ export function mergeSummary(summary: UsageSummary): MergedUsage {
       }))
       .sort((a, b) => a.day.localeCompare(b.day)),
     costQuality: {
-      providerReportedShare:
-        records === 0 ? 0 : providerReportedRecords / records,
-      unpricedShare: records === 0 ? 0 : unpricedRecords / records,
-      modelPricedShare:
-        records === 0
-          ? 0
-          : (records - providerReportedRecords - unpricedRecords) / records,
+      reportedUsd,
+      estimatedUsd,
+      unpricedTokens,
+      unpricedRecords,
       cacheSavingsUsd: cacheSavingsUsdTotal,
     },
     sources: summary.sources,

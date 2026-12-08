@@ -57,14 +57,23 @@ export function parseClaudeLine(line: string): UsageRecord | null {
   if (model.length === 0 || isIgnoredUsageModel(model)) return null;
 
   const messageId =
-    typeof messageRecord.id === "string" ? messageRecord.id : null;
+    typeof messageRecord.id === "string" ? messageRecord.id || null : null;
   const requestId =
-    typeof record.requestId === "string" ? record.requestId : null;
+    typeof record.requestId === "string" ? record.requestId || null : null;
   const dedupeKey =
     messageId === null && requestId === null
       ? null
-      : JSON.stringify([messageId, requestId]);
+      : `${messageId && requestId ? "request:" : "partial:"}${JSON.stringify([messageId, requestId])}`;
   const cost = record.costUSD;
+  const cacheCreationTokens = int(usageRecord.cache_creation_input_tokens);
+  const cacheCreation = usageRecord.cache_creation as
+    | { ephemeral_1h_input_tokens?: unknown }
+    | null
+    | undefined;
+  const cacheCreation1hTokens = Math.min(
+    cacheCreationTokens,
+    int(cacheCreation?.ephemeral_1h_input_tokens),
+  );
 
   return {
     provider: "claude",
@@ -75,10 +84,11 @@ export function parseClaudeLine(line: string): UsageRecord | null {
     totals: {
       uncachedInputTokens: int(usageRecord.input_tokens),
       cachedInputTokens: int(usageRecord.cache_read_input_tokens),
-      cacheCreationTokens: int(usageRecord.cache_creation_input_tokens),
+      cacheCreationTokens,
       outputTokens: int(usageRecord.output_tokens),
       reasoningTokens: 0,
     },
+    cacheCreation1hTokens,
     reportedCostUsd: nonNegativeCost(cost),
     dedupeKey,
   };
@@ -87,6 +97,7 @@ export function parseClaudeLine(line: string): UsageRecord | null {
 export interface CodexScanState {
   model: string;
   sessionId: string;
+  lastCumulativeUsageSignature: string | null;
   lastUsageSignature: string | null;
   lastUsageTimestampMs: number | null;
   sawSessionMeta: boolean;
@@ -98,6 +109,7 @@ export function initialCodexScanState(): CodexScanState {
   return {
     model: "",
     sessionId: "",
+    lastCumulativeUsageSignature: null,
     lastUsageSignature: null,
     lastUsageTimestampMs: null,
     sawSessionMeta: false,
@@ -108,6 +120,21 @@ export function initialCodexScanState(): CodexScanState {
 
 const FORK_COPY_MAX_GAP_MS = 1000;
 const DUPLICATE_USAGE_MAX_GAP_MS = 1000;
+
+function cumulativeUsageSignature(usage: unknown): string | null {
+  if (typeof usage !== "object" || usage === null) return null;
+  const counters = usage as Record<string, unknown>;
+  if (typeof counters.input_tokens !== "number" ||
+      typeof counters.output_tokens !== "number") return null;
+  return JSON.stringify([
+    counters.input_tokens,
+    int(counters.cached_input_tokens),
+    int(counters.cache_write_input_tokens),
+    counters.output_tokens,
+    int(counters.reasoning_output_tokens),
+    int(counters.total_tokens),
+  ]);
+}
 
 /**
  * Forked / resumed rollouts and subagent thread_spawn copies copy parent
@@ -163,7 +190,8 @@ export function parseCodexLine(
   if (payloadRecord.type !== "token_count") return null;
   const info = payloadRecord.info;
   if (typeof info !== "object" || info === null) return null;
-  const last = (info as Record<string, unknown>).last_token_usage;
+  const infoRecord = info as Record<string, unknown>;
+  const last = infoRecord.last_token_usage;
   if (typeof last !== "object" || last === null) return null;
   const lastRecord = last as Record<string, unknown>;
 
@@ -172,11 +200,19 @@ export function parseCodexLine(
   if (state.model.length === 0) return null;
 
   const signature = JSON.stringify(lastRecord);
-  const duplicateUsage =
+  const cumulative = cumulativeUsageSignature(infoRecord.total_token_usage);
+  // Rate-limit updates can repeat last_token_usage long after the request.
+  // Older rollouts without cumulative counters retain the adjacent fallback.
+  const repeatedDelta =
     signature === state.lastUsageSignature &&
     state.lastUsageTimestampMs !== null &&
     timestampMs >= state.lastUsageTimestampMs &&
     timestampMs - state.lastUsageTimestampMs < DUPLICATE_USAGE_MAX_GAP_MS;
+  const duplicateUsage =
+    cumulative !== null && state.lastCumulativeUsageSignature !== null
+      ? cumulative === state.lastCumulativeUsageSignature
+      : repeatedDelta;
+  state.lastCumulativeUsageSignature = cumulative;
   state.lastUsageSignature = signature;
   state.lastUsageTimestampMs = timestampMs;
   if (duplicateUsage) return null;

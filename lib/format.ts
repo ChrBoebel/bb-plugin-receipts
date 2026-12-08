@@ -174,13 +174,14 @@ function wallClockFormatter(timeZone: string): Intl.DateTimeFormat {
   return formatter;
 }
 
-function civilDayAfter(day: string): string {
-  const [year = 0, month = 1, dayOfMonth = 1] = day
-    .split("-")
-    .map((part) => Number.parseInt(part, 10));
-  const next = new Date(Date.UTC(year, month - 1, dayOfMonth));
-  next.setUTCDate(next.getUTCDate() + 1);
-  return next.toISOString().slice(0, 10);
+const DAY_MS = 86_400_000;
+
+export function inclusiveDayCount(sinceDay: string, untilDay: string): number {
+  return Math.round((Date.parse(untilDay) - Date.parse(sinceDay)) / DAY_MS) + 1;
+}
+
+export function shiftDay(day: string, days: number): string {
+  return new Date(Date.parse(day) + days * DAY_MS).toISOString().slice(0, 10);
 }
 
 /** Convert a civil date/time in an IANA zone to its UTC instant. */
@@ -235,7 +236,7 @@ export function localDayStartMs(day: string, timeZone: string): number {
 }
 
 export function localDayEndMs(day: string, timeZone: string): number {
-  return localDayStartMs(civilDayAfter(day), timeZone) - 1;
+  return localDayStartMs(shiftDay(day, 1), timeZone) - 1;
 }
 
 export function assertValidWindow(input: {

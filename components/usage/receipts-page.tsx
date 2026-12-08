@@ -3,656 +3,412 @@ import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import { ReloadIcon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import type { rpcContract } from "../../server";
-import type { MergedUsage, UsageChartMetric } from "../../lib/types";
-import { PROVIDER_ORDER } from "../../lib/types";
+import type { MergedUsage, UsageChartMetric, UsageProviderKind } from "../../lib/types";
+import { totalInputTokens } from "../../lib/types";
 import {
-  enumerateDays,
-  formatCount,
-  formatDayShort,
-  formatPercent,
-  formatTokens,
-  formatUsd,
-  makeWindow,
+  enumerateDays, formatCount, formatDayShort, formatPercent, formatTokens,
+  formatUsd, inclusiveDayCount, isValidDay, makeWindow, shiftDay,
 } from "../../lib/format";
-import { PROVIDER_COLOR, PROVIDER_LABEL, ProviderMark } from "./providers";
+import { usageCsv } from "../../lib/usage-csv";
+import { PROVIDER_LABEL, ProviderMark } from "./providers";
 import { UsageChartLegend, UsageProviderChart } from "./usage-chart";
 
-const WINDOW_OPTIONS = [
-  { days: 7 as const, label: "7 days" },
-  { days: 30 as const, label: "30 days" },
-  { days: 90 as const, label: "90 days" },
-];
-const SKELETON_DELAY_MS = 30;
+type UsageWindow = ReturnType<typeof makeWindow>;
+type Breakdown = "model" | "project" | "day";
+type Refresh = { id: number; mode: "refresh" | "rebuild" };
 
-function cn(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(" ");
+const WINDOWS = [7, 30, 90] as const;
+const BREAKDOWNS: Record<Breakdown, string> = { model: "Models", project: "Projects", day: "Days" };
+
+function sameWindow(data: MergedUsage | null, window: UsageWindow): data is MergedUsage {
+  return data !== null && data.sinceDay === window.sinceDay &&
+    data.untilDay === window.untilDay && data.timeZone === window.timeZone;
+}
+
+function downloadCsv(data: MergedUsage) {
+  const url = URL.createObjectURL(new Blob([usageCsv(data)], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `receipts-${data.sinceDay}-${data.untilDay}.csv`;
+  link.click();
+  globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function ReceiptsPage() {
   const rpc = useRpc<typeof rpcContract>();
   const [windowDays, setWindowDays] = useState<7 | 30 | 90>(30);
+  const [todayVersion, setTodayVersion] = useState(0);
+  const [custom, setCustom] = useState<UsageWindow | null>(null);
   const [metric, setMetric] = useState<UsageChartMetric>("cost");
-  const [breakdown, setBreakdown] = useState<"model" | "project" | "day">(
-    "model",
-  );
-  const [merged, setMerged] = useState<MergedUsage | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-  const [showSkeleton, setShowSkeleton] = useState(true);
-  const [reloadKey, setReloadKey] = useState(0);
-  const [windowVersion, setWindowVersion] = useState(0);
-  const hasLoadedRef = useRef(false);
-  const forceRefreshRef = useRef(false);
+  const [breakdown, setBreakdown] = useState<Breakdown>("model");
+  const [day, setDay] = useState("");
+  const [provider, setProvider] = useState<UsageProviderKind | "">("");
+  const [compare, setCompare] = useState(false);
+  const [refresh, setRefresh] = useState<Refresh>({ id: 0, mode: "refresh" });
+  const handledRefresh = useRef(0);
 
-  const window = useMemo(() => makeWindow(windowDays), [windowDays, windowVersion]);
-  const dataMatchesWindow =
-    merged !== null &&
-    merged.sinceDay === window.sinceDay &&
-    merged.untilDay === window.untilDay &&
-    merged.timeZone === window.timeZone;
-  const waitingForData = !dataMatchesWindow && !error;
+  const [data, setData] = useState<MergedUsage | null>(null);
+  const [pending, setPending] = useState(true);
+  const [error, setError] = useState(false);
+  const [comparison, setComparison] = useState<MergedUsage | null>(null);
+  const [comparisonError, setComparisonError] = useState(false);
+  const [detail, setDetail] = useState<{ key: string; data: MergedUsage | null } | null>(null);
+  const preset = useMemo(() => makeWindow(windowDays), [windowDays, todayVersion]);
+  const window = custom ?? preset;
+  const { sinceDay, untilDay, timeZone } = window;
 
   useEffect(() => {
-    if (!waitingForData) {
-      setShowSkeleton(false);
-      return;
-    }
-    const timeout = globalThis.setTimeout(
-      () => setShowSkeleton(true),
-      SKELETON_DELAY_MS,
-    );
-    return () => globalThis.clearTimeout(timeout);
-  }, [waitingForData]);
+    const midnight = new Date();
+    midnight.setHours(24, 0, 0, 0);
+    const timer = globalThis.setTimeout(() => setTodayVersion((version) => version + 1),
+      Math.max(1, midnight.getTime() - Date.now()));
+    return () => globalThis.clearTimeout(timer);
+  }, [preset.untilDay, todayVersion]);
 
   useEffect(() => {
-    let cancelled = false;
-    let settled = false;
-    const force = forceRefreshRef.current;
-    // Consume force for this request; if cleanup cancels before settle, put
-    // it back so Strict Mode / rapid toggles still hard-refresh once.
-    forceRefreshRef.current = false;
-    if (hasLoadedRef.current) setRefreshing(true);
-    setError(null);
-    void rpc
-      .call("getUsage", {
-        timeZone: window.timeZone,
-        sinceDay: window.sinceDay,
-        untilDay: window.untilDay,
-        force,
-      })
-      .then((result) => {
-        settled = true;
-        if (!cancelled) {
-          hasLoadedRef.current = true;
-          setMerged(result);
-          setRefreshing(false);
-        }
-      })
-      .catch((err: unknown) => {
-        settled = true;
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
-          setRefreshing(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-      if (force && !settled) forceRefreshRef.current = true;
-    };
-  }, [rpc, reloadKey, window.sinceDay, window.timeZone, window.untilDay, windowDays]);
+    let ignore = false;
+    const mode = refresh.id === handledRefresh.current ? null : refresh.mode;
+    handledRefresh.current = refresh.id;
+    setPending(true);
+    setError(false);
+    void rpc.call("getUsage", {
+      sinceDay, untilDay, timeZone,
+      force: mode === "rebuild",
+      refresh: mode === "refresh",
+    }).then((result) => {
+      if (!ignore) setData(result);
+    }).catch(() => {
+      if (!ignore) setError(true);
+    }).finally(() => {
+      if (!ignore) setPending(false);
+    });
+    return () => { ignore = true; };
+  }, [rpc, sinceDay, untilDay, timeZone, refresh]);
+
+  const current = sameWindow(data, window) ? data : null;
+  const previousWindow = useMemo(() => ({
+    sinceDay: shiftDay(sinceDay, -inclusiveDayCount(sinceDay, untilDay)),
+    untilDay: shiftDay(sinceDay, -1),
+    timeZone,
+  }), [sinceDay, untilDay, timeZone]);
 
   useEffect(() => {
-    const nextMidnight = new Date();
-    nextMidnight.setHours(24, 0, 0, 0);
-    const timeout = globalThis.setTimeout(
-      () => setWindowVersion((version) => version + 1),
-      Math.max(nextMidnight.getTime() - Date.now(), 1),
-    );
-    return () => globalThis.clearTimeout(timeout);
-  }, [window.untilDay]);
+    if (!compare || !current) return;
+    let ignore = false;
+    setComparisonError(false);
+    void rpc.call("getUsage", previousWindow).then((result) => {
+      if (!ignore) setComparison(result);
+    }).catch(() => {
+      if (!ignore) setComparisonError(true);
+    });
+    return () => { ignore = true; };
+  }, [rpc, compare, current, previousWindow]);
 
-  const days = useMemo(
-    () => (merged ? enumerateDays(merged.sinceDay, merged.untilDay) : []),
-    [merged],
-  );
+  const selectedDay = day >= sinceDay && day <= untilDay ? day : "";
+  const scope = JSON.stringify([sinceDay, untilDay, timeZone, selectedDay, provider, current?.readAt]);
+  useEffect(() => {
+    if (!current || (breakdown === "day") || (!selectedDay && !provider)) return;
+    let ignore = false;
+    void rpc.call("getUsage", {
+      sinceDay: selectedDay || sinceDay,
+      untilDay: selectedDay || untilDay,
+      timeZone,
+      provider: provider || undefined,
+    }).then((result) => {
+      if (!ignore) setDetail({ key: scope, data: result });
+    }).catch(() => {
+      if (!ignore) setDetail({ key: scope, data: null });
+    });
+    return () => { ignore = true; };
+  }, [rpc, current, breakdown, selectedDay, provider, sinceDay, untilDay, timeZone, scope]);
 
-  const cursorSource = merged?.sources.find(
-    (source) => source.provider === "cursor",
-  );
-  const cursorEnabled =
-    cursorSource !== undefined && cursorSource.path !== "(disabled)";
-  const visibleProviders = useMemo(
-    () =>
-      PROVIDER_ORDER.filter(
-        (provider) => provider !== "cursor" || cursorEnabled,
-      ),
-    [cursorEnabled],
-  );
-  const cursorWarning =
-    cursorSource &&
-    cursorSource.path !== "(disabled)" &&
-    cursorSource.status !== "ok"
-      ? cursorSource.message || `Cursor usage is ${cursorSource.status}.`
-      : null;
-
-  const orderedProviders = useMemo(() => {
-    if (!merged) return [];
-    const visible = new Set(visibleProviders);
-    return [...merged.providers]
-      .sort((a, b) =>
-        metric === "cost"
-          ? b.costUsd - a.costUsd
-          : b.totalTokens - a.totalTokens,
-      )
-      .filter((provider) => visible.has(provider.provider));
-  }, [merged, metric, visibleProviders]);
-
-  const recentDays = useMemo(
-    () => (merged ? [...merged.daily].reverse().slice(0, 8) : []),
-    [merged],
-  );
-
-  const activeDays = merged?.daily.filter((day) => day.totalTokens > 0).length ?? 0;
-  const dailyAverage =
-    !merged || activeDays === 0 ? 0 : merged.totalTokens / activeDays;
-  const observedInput = merged
-    ? merged.uncachedInputTokens + merged.cachedInputTokens
-    : 0;
-  const cachedShare =
-    !merged || observedInput === 0
-      ? 0
-      : merged.cachedInputTokens / observedInput;
+  const days = useMemo(() => enumerateDays(sinceDay, untilDay), [sinceDay, untilDay]);
+  const scoped = !selectedDay && !provider ? current : detail?.key === scope ? detail.data : null;
+  const detailError = detail?.key === scope && detail.data === null;
+  const visibleProviders = useMemo(() => data?.providers.filter((entry) => entry.records > 0)
+    .map((entry) => entry.provider) ?? [], [data]);
+  const incomplete = data?.pricing.status === "unavailable" || data?.sources.some((source) =>
+    source.status === "failed" || source.status === "partial" ||
+    (source.provider === "cursor" && source.path !== "(disabled)" && source.status === "missing"));
+  const previous = sameWindow(comparison, previousWindow) ? comparison : null;
+  const refreshUsage = (mode: Refresh["mode"]) =>
+    setRefresh((request) => ({ id: request.id + 1, mode }));
+  const chooseDay = (next: string) => {
+    setDay(next);
+    if (next && breakdown === "day") setBreakdown("model");
+  };
+  const resetFilters = () => { setDay(""); setProvider(""); };
 
   return (
     <div className="receipts-page h-full min-h-0 overflow-auto bg-background text-foreground">
-      <div className="mx-auto flex w-full max-w-6xl flex-col gap-8 px-6 py-6">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <p className="text-sm text-muted-foreground">
-            {formatDayShort(window.sinceDay)} to {formatDayShort(window.untilDay)}
-          </p>
-          <div className="flex items-center gap-2">
-            <div className="flex overflow-hidden rounded-md border border-border">
-              {WINDOW_OPTIONS.map((option) => (
-                <button
-                  key={option.days}
-                  type="button"
-                  onClick={() => setWindowDays(option.days)}
-                  className={cn(
-                    "cursor-pointer px-3 py-1.5 text-xs",
-                    option.days === windowDays
-                      ? "bg-muted text-foreground"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {option.label}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                forceRefreshRef.current = true;
-                setReloadKey((value) => value + 1);
-              }}
-              aria-label="Refresh usage"
-              disabled={refreshing}
-              className={cn(
-                "cursor-pointer rounded-md border border-border p-2 text-muted-foreground hover:text-foreground disabled:opacity-50",
-                refreshing && "animate-spin",
-              )}
-            >
-              <HugeiconsIcon icon={ReloadIcon} size={14} />
+      <main className="mx-auto flex max-w-6xl flex-col gap-6 px-3 py-5 sm:px-6">
+        <header className="relative flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {WINDOWS.map((size) => (
+              <button key={size} type="button" className="receipt-control"
+                aria-pressed={custom === null && windowDays === size}
+                onClick={() => { setCustom(null); setWindowDays(size); resetFilters(); }}>
+                {size} days
+              </button>
+            ))}
+            <DateRange window={window} latestDay={preset.untilDay}
+              apply={(range) => { setCustom(range); resetFilters(); }} />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" className="receipt-control" aria-pressed={compare}
+              onClick={() => { setComparison(null); setCompare(!compare); }}>
+              Compare
+            </button>
+            <button type="button" className="receipt-control" onClick={() => current && downloadCsv(current)}
+              disabled={!current}>CSV</button>
+            <button type="button" aria-label="Refresh usage" title="Refresh usage"
+              className="receipt-control px-2.5" disabled={pending}
+              onClick={() => refreshUsage("refresh")}>
+              <HugeiconsIcon icon={ReloadIcon} size={16} aria-hidden />
             </button>
           </div>
-        </div>
+        </header>
 
-        {showSkeleton ? (
-          <UsageSkeleton />
-        ) : error ? (
-          <div className="rounded-md border border-destructive/40 px-4 py-3 text-sm text-destructive">
-            Failed to load usage: {error}
-          </div>
-        ) : merged ? (
-          <>
-            {cursorWarning ? (
-              <div
-                role="status"
-                className="rounded-md border border-amber-500/40 bg-amber-500/5 px-4 py-3 text-sm text-amber-700 dark:text-amber-300"
-              >
-                Cursor usage is{" "}
-                {cursorSource?.status === "partial"
-                  ? "incomplete"
-                  : "unavailable"}
-                : {cursorWarning}
-              </div>
-            ) : null}
-            <section className="grid gap-6 lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)]">
-              <div className="flex flex-col gap-5">
-                <div className="flex flex-col gap-1">
-                  <span className="text-xs tracking-wide text-muted-foreground uppercase">
-                    {metric === "cost" ? "Raw token cost" : "Processed tokens"}
-                  </span>
-                  <span className="text-4xl font-semibold text-foreground tabular-nums">
-                    {metric === "cost"
-                      ? `${formatUsd(merged.costUsd)}*`
-                      : formatTokens(merged.totalTokens)}
-                  </span>
-                  <span className="text-xs text-muted-foreground">
-                    {metric === "cost"
-                      ? "* if billed at full API rate"
-                      : `Input, cache reads and output across ${formatCount(merged.sessions)} sessions.`}
-                  </span>
+        {error && <p role="status" className="text-sm text-destructive">Refresh failed. <button
+          type="button" className="underline" onClick={() => refreshUsage("refresh")}>Retry</button></p>}
+        {!data && <div role="status" className="min-h-64 text-sm text-muted-foreground">
+          {pending ? "Loading usage…" : null}
+        </div>}
+        {data && (
+          <div aria-busy={pending} className="flex flex-col gap-6">
+            <section className="grid min-w-0 gap-4 md:grid-cols-[minmax(12rem,1fr)_minmax(0,2fr)]">
+              <div className="min-w-0">
+                <div className="mb-1 text-sm text-muted-foreground">{windowLabel(data)}</div>
+                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                  <div className="text-3xl font-semibold tracking-tight tabular-nums">
+                    {metric === "cost" ? formatUsd(data.costUsd) : formatTokens(data.totalTokens)}
+                  </div>
+                  <span className="text-xs text-muted-foreground">{metric === "cost" ? "Token cost" : "Tokens"}</span>
                 </div>
-
-                {orderedProviders.map((provider) => {
-                  const share =
-                    metric === "cost" ? provider.costShare : provider.tokenShare;
-                  return (
-                    <div key={provider.provider} className="flex flex-col gap-1.5">
-                      <div className="flex items-baseline justify-between">
-                        <span className="flex items-center gap-2 text-sm text-foreground">
-                          <ProviderMark
-                            provider={provider.provider}
-                            className="size-4"
-                          />
-                          {PROVIDER_LABEL[provider.provider]}
-                        </span>
-                        <span className="text-sm text-foreground tabular-nums">
-                          {metric === "cost"
-                            ? formatUsd(provider.costUsd)
-                            : formatTokens(provider.totalTokens)}
-                        </span>
-                      </div>
-                      <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
-                        <div
-                          className="h-full"
-                          style={{
-                            width: `${(share * 100).toFixed(1)}%`,
-                            backgroundColor: PROVIDER_COLOR[provider.provider],
-                          }}
-                        />
-                      </div>
-                      <span className="text-xs text-muted-foreground">
-                        {metric === "cost"
-                          ? `${formatPercent(share)} of cost · ${formatTokens(provider.totalTokens)} tokens`
-                          : `${formatPercent(share)} of tokens · ${formatUsd(provider.costUsd)}`}
+                <div className="mt-1 min-h-5 text-xs text-muted-foreground" aria-live="polite">
+                  {!current ? "Updating…" : compare && (
+                    comparisonError ? "Comparison unavailable" : previous ?
+                      <Comparison current={current} previous={previous} metric={metric} /> : "Comparing…"
+                  )}
+                </div>
+                <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-sm">
+                  {data.providers.filter((entry) => entry.records > 0).map((entry) => (
+                    <span key={entry.provider} className="flex items-center gap-1.5">
+                      <ProviderMark provider={entry.provider} className="size-3.5 shrink-0" />
+                      <span>{PROVIDER_LABEL[entry.provider]}</span>
+                      <span className="tabular-nums text-muted-foreground">
+                        {metric === "cost" ? formatUsd(entry.costUsd) : formatTokens(entry.totalTokens)}
                       </span>
-                    </div>
-                  );
-                })}
+                    </span>
+                  ))}
+                </div>
               </div>
-
-              <div className="flex flex-col gap-3">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h2 className="text-sm font-medium text-foreground">
-                    Daily {metric === "tokens" ? "processed tokens" : "cost"}
-                  </h2>
-                  <div className="flex items-center gap-4">
-                    <div className="flex overflow-hidden rounded-md border border-border">
-                      {(["cost", "tokens"] as const).map((option) => (
-                        <button
-                          key={option}
-                          type="button"
-                          onClick={() => setMetric(option)}
-                          className={cn(
-                            "cursor-pointer px-2.5 py-1 text-[10px] tracking-wide uppercase",
-                            option === metric
-                              ? "bg-muted text-foreground"
-                              : "text-muted-foreground hover:text-foreground",
-                          )}
-                        >
-                          {option}
-                        </button>
-                      ))}
-                    </div>
-                    <UsageChartLegend providers={visibleProviders} />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <UsageChartLegend providers={visibleProviders} />
+                  <div className="flex gap-1" aria-label="Chart metric" role="group">
+                    <button className="receipt-control" type="button" aria-pressed={metric === "cost"}
+                      onClick={() => setMetric("cost")}>Cost</button>
+                    <button className="receipt-control" type="button" aria-pressed={metric === "tokens"}
+                      onClick={() => setMetric("tokens")}>Tokens</button>
                   </div>
                 </div>
-                <UsageProviderChart
-                  days={days}
-                  daily={merged.daily}
-                  metric={metric}
-                  providers={visibleProviders}
-                />
+                <UsageProviderChart days={current ? days : enumerateDays(data.sinceDay, data.untilDay)}
+                  daily={data.daily} metric={metric} providers={visibleProviders}
+                  selectedDay={selectedDay} onSelect={current ? chooseDay : undefined} />
               </div>
             </section>
 
-            <section className="grid grid-cols-2 gap-px border-y border-border bg-border md:grid-cols-5">
-              <Metric
-                label="Processed tokens"
-                value={formatTokens(merged.totalTokens)}
-                detail={`${formatTokens(dailyAverage)} per active day`}
-              />
-              <Metric
-                label="Cached input"
-                value={formatTokens(merged.cachedInputTokens)}
-                detail={`${formatPercent(cachedShare)} of observed input`}
-              />
-              <Metric
-                label="Uncached input"
-                value={formatTokens(merged.uncachedInputTokens)}
-                detail={`${formatTokens(merged.cacheCreationTokens)} cache writes`}
-              />
-              <Metric
-                label="Output"
-                value={formatTokens(merged.outputTokens)}
-                detail={`includes ${formatTokens(merged.reasoningTokens)} reasoning`}
-              />
-              <Metric
-                label="Cache savings"
-                value={formatUsd(merged.costQuality.cacheSavingsUsd)}
-                detail="vs full (uncached) input rates"
-              />
-            </section>
+            <div className="grid grid-cols-2 gap-3 border-y border-border py-3 sm:grid-cols-5">
+              <Metric label="Reported" value={formatUsd(data.costQuality.reportedUsd)} />
+              <Metric label="Estimated" value={formatUsd(data.costQuality.estimatedUsd)} />
+              <Metric label="Unpriced" value={`${formatTokens(data.costQuality.unpricedTokens)} tokens`} />
+              <Metric label="Cache savings" value={formatUsd(data.costQuality.cacheSavingsUsd)} />
+              <Metric label="Cache reads" value={totalInputTokens(data) === 0 ? "—" :
+                formatPercent(data.cachedInputTokens / totalInputTokens(data))} />
+            </div>
 
-            <section className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
-              <div className="flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-3">
-                  <h2 className="text-sm font-medium text-foreground">
-                    Breakdown
-                  </h2>
-                  <div className="flex overflow-hidden rounded-md border border-border">
-                    {(["model", "project", "day"] as const).map((option) => (
-                      <button
-                        key={option}
-                        type="button"
-                        onClick={() => setBreakdown(option)}
-                        className={cn(
-                          "cursor-pointer px-2.5 py-1 text-[10px] tracking-wide uppercase",
-                          option === breakdown
-                            ? "bg-muted text-foreground"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        {option}
-                      </button>
-                    ))}
-                  </div>
+            <section className="min-w-0">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-1" role="group" aria-label="Breakdown">
+                  {(Object.keys(BREAKDOWNS) as Breakdown[]).map((key) => (
+                    <button key={key} type="button" className="receipt-control" aria-pressed={breakdown === key}
+                      onClick={() => setBreakdown(key)}>{BREAKDOWNS[key]}</button>
+                  ))}
                 </div>
-
-                {breakdown === "model" ? (
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b border-border text-left text-xs text-muted-foreground">
-                        <th className="py-2 font-normal">Model</th>
-                        <th className="py-2 text-right font-normal">Cost</th>
-                        <th className="py-2 text-right font-normal">Share</th>
-                        <th className="py-2 text-right font-normal">Tokens</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {merged.models.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={4}
-                            className="py-6 text-center text-muted-foreground"
-                          >
-                            No activity in this window.
-                          </td>
-                        </tr>
-                      ) : (
-                        merged.models.map((model) => (
-                          <tr
-                            key={`${model.provider}:${model.model}`}
-                            className="border-b border-border/50"
-                          >
-                            <td className="py-2 text-foreground">
-                              <span className="flex items-center gap-2">
-                                <ProviderMark
-                                  provider={model.provider}
-                                  className="size-3.5"
-                                />
-                                {model.model}
-                              </span>
-                            </td>
-                            <td className="py-2 text-right text-foreground tabular-nums">
-                              {formatUsd(model.costUsd)}
-                            </td>
-                            <td className="py-2 text-right text-muted-foreground tabular-nums">
-                              {formatPercent(model.costShare)}
-                            </td>
-                            <td className="py-2 text-right text-muted-foreground tabular-nums">
-                              {formatTokens(model.totalTokens)}
-                            </td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                ) : breakdown === "project" ? (
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b border-border text-left text-xs text-muted-foreground">
-                        <th className="py-2 font-normal">Project</th>
-                        <th className="py-2 text-right font-normal">Cost</th>
-                        <th className="py-2 text-right font-normal">Share</th>
-                        <th className="py-2 text-right font-normal">Tokens</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {merged.projects.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={4}
-                            className="py-6 text-center text-muted-foreground"
-                          >
-                            No activity in this window.
-                          </td>
-                        </tr>
-                      ) : (
-                        merged.projects.map((project) => (
-                          <tr
-                            key={`${project.projectPath}\0${project.project}`}
-                            className="border-b border-border/50"
-                          >
-                            <td className="py-2 text-foreground">
-                              <ProjectLabel
-                                name={project.project}
-                                path={project.projectPath}
-                                threadId={project.threadId}
-                              />
-                            </td>
-                            <td className="py-2 text-right text-foreground tabular-nums">
-                              {formatUsd(project.costUsd)}
-                            </td>
-                            <td className="py-2 text-right text-muted-foreground tabular-nums">
-                              {formatPercent(project.costShare)}
-                            </td>
-                            <td className="py-2 text-right text-muted-foreground tabular-nums">
-                              {formatTokens(project.totalTokens)}
-                            </td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                ) : (
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b border-border text-left text-xs text-muted-foreground">
-                        <th className="py-2 font-normal">Day</th>
-                        {visibleProviders.map((provider) => (
-                          <th key={provider} className="py-2 text-right font-normal">
-                            {PROVIDER_LABEL[provider]}
-                          </th>
-                        ))}
-                        <th className="py-2 text-right font-normal">Total</th>
-                        <th className="py-2 text-right font-normal">Tokens</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {recentDays.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={visibleProviders.length + 3}
-                            className="py-6 text-center text-muted-foreground"
-                          >
-                            No activity in this window.
-                          </td>
-                        </tr>
-                      ) : (
-                        recentDays.map((day) => (
-                          <tr key={day.day} className="border-b border-border/50">
-                            <td className="py-2 text-foreground">
-                              {formatDayShort(day.day)}
-                            </td>
-                            {visibleProviders.map((provider) => (
-                              <td
-                                key={provider}
-                                className="py-2 text-right text-muted-foreground tabular-nums"
-                              >
-                                {formatUsd(day.byProvider[provider]?.costUsd ?? 0)}
-                              </td>
-                            ))}
-                            <td className="py-2 text-right text-foreground tabular-nums">
-                              {formatUsd(day.costUsd)}
-                            </td>
-                            <td className="py-2 text-right text-muted-foreground tabular-nums">
-                              {formatTokens(day.totalTokens)}
-                            </td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
+                {breakdown !== "day" && (
+                  <div className="flex flex-wrap gap-1">
+                    <select className="receipt-control" aria-label="Filter by day" value={selectedDay}
+                      onChange={(event) => chooseDay(event.target.value)}>
+                      <option value="">All days</option>
+                      {days.map((value) => <option key={value} value={value}>{formatDayShort(value)}</option>)}
+                    </select>
+                    <select className="receipt-control" aria-label="Filter by provider" value={provider}
+                      onChange={(event) => setProvider(event.target.value as UsageProviderKind | "")}>
+                      <option value="">All providers</option>
+                      {visibleProviders.map((value) => <option key={value} value={value}>{PROVIDER_LABEL[value]}</option>)}
+                    </select>
+                  </div>
                 )}
               </div>
-
-              <div className="flex flex-col gap-2 text-sm">
-                <h2 className="text-sm font-medium text-foreground">Cost quality</h2>
-                <QualityRow
-                  label="Provider reported"
-                  value={formatPercent(merged.costQuality.providerReportedShare)}
-                />
-                <QualityRow
-                  label="Model priced"
-                  value={formatPercent(merged.costQuality.modelPricedShare)}
-                />
-                <QualityRow
-                  label="Unpriced"
-                  value={formatPercent(merged.costQuality.unpricedShare)}
-                />
-                <QualityRow
-                  label="Cache savings"
-                  value={formatUsd(merged.costQuality.cacheSavingsUsd)}
-                />
-                <p className="pt-2 text-xs text-muted-foreground">
-                  {merged.cache.summaryHit
-                    ? `Cache hit in ${formatCount(merged.scanDurationMs)}ms`
-                    : `Scanned in ${formatCount(merged.scanDurationMs)}ms · ${formatCount(merged.cache.fileHits)} cached files · ${formatCount(merged.cache.filesParsed)} parsed`}{" "}
-                  · rates {merged.pricing.status}
+              {breakdown === "day" && current ? (
+                <DayTable data={current} days={days} metric={metric} onSelect={chooseDay} />
+              ) : breakdown !== "day" && scoped ? (
+                <BreakdownTable data={scoped} breakdown={breakdown} metric={metric} />
+              ) : (
+                <p className="min-h-24 py-3 text-sm text-muted-foreground" role="status">
+                  {detailError ? "Breakdown unavailable" : "Loading…"}
                 </p>
-              </div>
+              )}
             </section>
-          </>
-        ) : null}
-      </div>
+
+            <details className="border-t border-border pt-3">
+              <summary className="receipt-disclosure text-sm">
+                Sources{incomplete ? " · Incomplete" : ""}
+              </summary>
+              <div className="grid gap-1.5 py-3 text-sm">
+                {data.sources.filter((source) => source.path !== "(disabled)").map((source) => (
+                  <div key={source.provider} className="flex flex-wrap justify-between gap-x-3">
+                    <span>{PROVIDER_LABEL[source.provider]}</span>
+                    <span className="text-muted-foreground">{sourceStatus(source, data)}</span>
+                  </div>
+                ))}
+                <div className="flex flex-wrap justify-between gap-x-3">
+                  <span>Checked</span>
+                  <time className="text-muted-foreground" dateTime={data.readAt}>
+                    {new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" }).format(new Date(data.readAt))}
+                  </time>
+                </div>
+                <div className="flex flex-wrap justify-between gap-x-3">
+                  <span>Rates</span>
+                  <span className="text-muted-foreground">{data.pricing.status === "unavailable" ? "Unavailable" :
+                    `LiteLLM · ${data.pricing.fetchedAt?.slice(0, 10) ?? "Unknown date"}`}</span>
+                </div>
+              </div>
+              <button type="button" className="receipt-control" disabled={pending} onClick={() => refreshUsage("rebuild")}>
+                Rebuild cache
+              </button>
+            </details>
+          </div>
+        )}
+      </main>
     </div>
   );
 }
 
-function ProjectLabel({
-  name,
-  path,
-  threadId,
-}: {
-  name: string;
-  path: string;
-  threadId: string | null;
+function windowLabel({ sinceDay, untilDay }: UsageWindow): string {
+  const label = (day: string) => `${formatDayShort(day)}, ${day.slice(0, 4)}`;
+  if (sinceDay === untilDay) return label(untilDay);
+  return `${sinceDay.slice(0, 4) === untilDay.slice(0, 4) ? formatDayShort(sinceDay) : label(sinceDay)} – ${label(untilDay)}`;
+}
+
+function DateRange({ window, latestDay, apply }: {
+  window: UsageWindow;
+  latestDay: string;
+  apply: (window: UsageWindow) => void;
+}) {
+  const details = useRef<HTMLDetailsElement>(null);
+  const [start, setStart] = useState(window.sinceDay);
+  const [end, setEnd] = useState(window.untilDay);
+  const valid = isValidDay(start) && isValidDay(end) && start <= end &&
+    end <= latestDay && inclusiveDayCount(start, end) <= 90;
+  return (
+    <details ref={details} className="receipt-date-picker" onBlur={(event) => {
+      if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+    }} onKeyDown={(event) => {
+      if (event.key === "Escape" && details.current?.open) {
+        details.current.open = false;
+        details.current.querySelector("summary")?.focus();
+      }
+    }}>
+      <summary className="receipt-control receipt-disclosure" onClick={() => {
+        if (!details.current?.open) { setStart(window.sinceDay); setEnd(window.untilDay); }
+      }}>Dates</summary>
+      <form className="receipt-dates absolute left-0 top-full z-10 mt-1 grid w-64 max-w-full gap-2 rounded-lg border border-border bg-background p-3 shadow-md"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!valid) return;
+          apply({ sinceDay: start, untilDay: end, timeZone: window.timeZone });
+          if (details.current) {
+            details.current.open = false;
+            details.current.querySelector("summary")?.focus();
+          }
+        }}>
+        <label className="grid gap-1 text-xs">From <input type="date" className="receipt-control"
+          required max={end || latestDay} value={start} onChange={(event) => setStart(event.target.value)} /></label>
+        <label className="grid gap-1 text-xs">To <input type="date" className="receipt-control"
+          required min={start} max={latestDay} value={end} onChange={(event) => setEnd(event.target.value)} /></label>
+        <span className="text-xs text-muted-foreground">Up to 90 days</span>
+        <button type="submit" className="receipt-control" disabled={!valid}>Apply</button>
+      </form>
+    </details>
+  );
+}
+
+function Comparison({ current, previous, metric }: {
+  current: MergedUsage; previous: MergedUsage; metric: UsageChartMetric;
+}) {
+  const cost = metric === "cost";
+  const before = cost ? previous.costUsd : previous.totalTokens;
+  const delta = (cost ? current.costUsd : current.totalTokens) - before;
+  const formatted = before === 0 ? (cost ? formatUsd(delta) : formatTokens(delta)) : formatPercent(delta / before);
+  return <span title={windowLabel(previous)}>{delta > 0 ? "+" : ""}{formatted} vs previous period</span>;
+}
+
+function Metric({ label, value }: { label: string; value: string }) {
+  return <div className="min-w-0"><div className="text-xs text-muted-foreground">{label}</div>
+    <div className="text-base tabular-nums sm:text-lg">{value}</div></div>;
+}
+
+function sourceStatus(source: MergedUsage["sources"][number], data: MergedUsage): string {
+  if (source.status === "failed") return source.message ?? "Unavailable";
+  if (source.status === "partial") return source.message ?? "Incomplete";
+  if (source.status === "missing") return source.message ?? "No data";
+  if (!data.providers.some((entry) => entry.provider === source.provider && entry.records > 0)) return "No activity";
+  return source.message ?? "Available";
+}
+
+function DayTable({ data, days, metric, onSelect }: {
+  data: MergedUsage; days: readonly string[]; metric: UsageChartMetric; onSelect: (day: string) => void;
+}) {
+  const counts = new Map(data.daily.map((entry) => [entry.day, entry]));
+  return <table className="receipt-table"><thead><tr><th>Day</th>
+    <th>{metric === "cost" ? "USD" : "Tokens"}</th></tr></thead><tbody>
+    {[...days].reverse().map((day) => {
+      const row = counts.get(day);
+      return <tr key={day}><td><button className="receipt-control" type="button" onClick={() => onSelect(day)}>
+        {formatDayShort(day)}</button></td>
+        <td>{metric === "cost" ? formatUsd(row?.costUsd ?? 0) : formatCount(row?.totalTokens ?? 0)}</td></tr>;
+    })}
+  </tbody></table>;
+}
+
+function BreakdownTable({ data, breakdown, metric }: {
+  data: MergedUsage; breakdown: "model" | "project"; metric: UsageChartMetric;
 }) {
   const navigate = useBbNavigate();
-  if (!threadId) {
-    return <span title={path || undefined}>{name}</span>;
-  }
-  return (
-    <button
-      type="button"
-      title={path || undefined}
-      onClick={() => navigate.toThread(threadId)}
-      className="cursor-pointer text-left text-foreground underline decoration-dotted decoration-foreground/25 underline-offset-2"
-    >
-      {name}
-    </button>
-  );
-}
-
-function Metric({
-  label,
-  value,
-  detail,
-}: {
-  label: string;
-  value: string;
-  detail: string;
-}) {
-  return (
-    <div className="flex flex-col gap-0.5 bg-background px-4 py-3">
-      <span className="text-xs text-muted-foreground">{label}</span>
-      <span className="text-lg text-foreground tabular-nums">{value}</span>
-      <span className="text-xs text-muted-foreground">{detail}</span>
-    </div>
-  );
-}
-
-function QualityRow({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex items-center justify-between gap-3 text-muted-foreground">
-      <span>{label}</span>
-      <span className="tabular-nums text-foreground">{value}</span>
-    </div>
-  );
-}
-
-const SKELETON_BAR_HEIGHTS = [34, 58, 41, 72, 22, 12, 49, 63, 80, 38, 55, 26, 44, 67];
-
-function UsageSkeleton() {
-  return (
-    <>
-      <section className="grid gap-6 lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)]">
-        <div className="flex flex-col gap-5">
-          <div className="flex flex-col gap-1">
-            <span className="text-xs tracking-wide text-muted-foreground uppercase">
-              Raw token cost
-            </span>
-            <div className="my-1.5 h-8 w-36 rounded-sm bg-muted" />
-            <div className="h-3 w-28 rounded-sm bg-muted" />
+  const rows = breakdown === "model" ? data.models.map((row) => ({
+    ...row, id: `${row.provider}:${row.model}`, name: row.model, threadId: null, path: "",
+  })) : data.projects.map((row) => ({
+    ...row, id: row.projectPath, name: row.project, provider: null, path: row.projectPath,
+  }));
+  rows.sort((a, b) => metric === "cost" ? b.costUsd - a.costUsd : b.totalTokens - a.totalTokens);
+  if (!rows.length) return <p className="py-4 text-sm text-muted-foreground">No activity</p>;
+  return <table className="receipt-table"><thead><tr>
+    <th>{breakdown === "model" ? "Model" : "Project"}</th>
+    <th>{metric === "cost" ? "USD" : "Tokens"}</th>
+  </tr></thead><tbody>
+    {rows.map((row) => (
+      <tr key={row.id}>
+        <td>
+          <div className="flex items-start gap-1.5 [overflow-wrap:anywhere]" title={row.path || row.name}>
+            {row.provider && <ProviderMark provider={row.provider} className="mt-0.5 size-3.5 shrink-0" />}
+            {row.threadId ? <button className="text-left underline decoration-dotted" type="button"
+              onClick={() => row.threadId && navigate.toThread(row.threadId)}>{row.name}</button> : row.name}
           </div>
-          {PROVIDER_ORDER.map((provider) => (
-            <div key={provider} className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-2 text-sm text-foreground">
-                  <ProviderMark provider={provider} className="size-4" />
-                  {PROVIDER_LABEL[provider]}
-                </span>
-                <div className="h-3.5 w-14 rounded-sm bg-muted" />
-              </div>
-              <div className="h-1 w-full rounded-full bg-muted" />
-              <div className="h-3 w-36 rounded-sm bg-muted" />
-            </div>
-          ))}
-        </div>
-        <div className="flex flex-col gap-3">
-          <h2 className="py-1 text-sm font-medium text-foreground">Daily cost</h2>
-          <div className="flex h-56 items-end gap-1 pl-16">
-            {SKELETON_BAR_HEIGHTS.map((height) => (
-              <div
-                key={height}
-                className="flex-1 rounded-sm bg-muted"
-                style={{ height: `${height}%` }}
-              />
-            ))}
-          </div>
-        </div>
-      </section>
-      <section className="grid grid-cols-2 gap-px border-y border-border bg-border md:grid-cols-5">
-        {Array.from({ length: 5 }, (_, index) => (
-          <div key={index} className="bg-background px-4 py-3">
-            <div className="mb-2 h-3 w-20 rounded-sm bg-muted" />
-            <div className="mb-1 h-5 w-16 rounded-sm bg-muted" />
-            <div className="h-3 w-28 rounded-sm bg-muted" />
-          </div>
-        ))}
-      </section>
-    </>
-  );
+        </td>
+        <td>{metric === "cost" ? formatUsd(row.costUsd) : formatCount(row.totalTokens)}</td>
+      </tr>
+    ))}
+  </tbody></table>;
 }

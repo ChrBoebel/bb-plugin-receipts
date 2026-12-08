@@ -1,8 +1,7 @@
 # Receipts
 
-A [bb](https://github.com/get-bb/bb) plugin that shows what each coding agent
-actually cost — Claude Code, Codex, Hermes Agent, OpenCode, Pi and Cursor —
-with a daily chart and a model / project / day breakdown.
+Track token usage and costs across Claude Code, Codex, Hermes Agent, OpenCode,
+Pi and Cursor in [bb](https://github.com/get-bb/bb).
 
 Requires bb `>= 0.41`. Git installs need `npm` on PATH.
 
@@ -36,8 +35,8 @@ bb receipts show [--days 7|30|90] [--force]
 
 ## Features
 
-- Sidebar **Receipts** panel with 7 / 30 / 90 day windows
-- Provider split, daily chart, and model / project / day breakdown
+- Usage panel with presets, custom dates, previous-period comparison and CSV export
+- Select a day in the chart or table to see models and projects for that day
 - Project rows map to bb projects when possible; personal `env_*` workspaces
   link to their thread; `~/Documents/Codex/*` chats merge into **Unassociated
   Codex chats**; unmatched folders stay as their own rows
@@ -76,6 +75,8 @@ sessions and their subagents land on the right project instead of in
 
 ### OpenCode cost
 
+OpenCode usage follows message dates. Any remaining session totals are dated to the session start. Hermes provides session totals, which Receipts dates to session start.
+
 OpenCode records the cost itself and Receipts takes that number as-is. A `0` is
 meaningful: OpenCode's free and subscription-included models genuinely cost
 nothing, and re-pricing them at API rates would invent spend that was never
@@ -101,7 +102,7 @@ All durable state lives under `~/.bb/plugins/receipts/`:
 | `base-cache.json`  | Aggregated 90-day buckets/sessions for instant window slices      |
 | `model-rates.json` | Cached LiteLLM pricing table                                      |
 
-Refresh / `--force` deletes the scan + base caches and re-reads the sources.
+Refresh checks for updates. **Sources → Rebuild cache** or `--force` rebuilds from the original data.
 
 ## Develop
 
@@ -110,6 +111,7 @@ npm install
 bb plugin install .
 bb plugin dev
 npm run typecheck
+npm test
 ```
 
 `dist/` is a local build artifact (gitignored). Git installs build from source.

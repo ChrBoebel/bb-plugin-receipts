@@ -6,7 +6,7 @@ export type UsageProviderKind =
   | "hermes"
   | "opencode";
 export const CURSOR_ACCOUNT_PROJECT_PATH = "\0cursor-account";
-export type UsageCostSource = "providerReported" | "modelPriced" | "unpriced";
+export type UsageCostSource = "providerReported" | "sourceEstimated" | "modelPriced" | "unpriced";
 export type UsageChartMetric = "cost" | "tokens";
 
 export interface UsageTokenTotals {
@@ -25,7 +25,10 @@ export interface UsageRecord {
   /** Normalized workspace cwd, or "" when unknown. */
   projectPath: string;
   totals: UsageTokenTotals;
+  /** Subset of cacheCreationTokens written with Anthropic's one-hour TTL. */
+  cacheCreation1hTokens?: number;
   reportedCostUsd: number | null;
+  estimatedCostUsd?: number | null;
   dedupeKey: string | null;
 }
 
@@ -123,9 +126,10 @@ export interface MergedUsage {
   projects: ProjectTotals[];
   daily: DailyTotals[];
   costQuality: {
-    providerReportedShare: number;
-    modelPricedShare: number;
-    unpricedShare: number;
+    reportedUsd: number;
+    estimatedUsd: number;
+    unpricedTokens: number;
+    unpricedRecords: number;
     cacheSavingsUsd: number;
   };
   sources: UsageSource[];
@@ -173,11 +177,14 @@ export function addTotals(
   };
 }
 
-export function totalTokens(totals: UsageTokenTotals): number {
+export function totalInputTokens(totals: UsageTokenTotals): number {
   return (
     totals.uncachedInputTokens +
     totals.cachedInputTokens +
-    totals.cacheCreationTokens +
-    totals.outputTokens
+    totals.cacheCreationTokens
   );
+}
+
+export function totalTokens(totals: UsageTokenTotals): number {
+  return totalInputTokens(totals) + totals.outputTokens;
 }

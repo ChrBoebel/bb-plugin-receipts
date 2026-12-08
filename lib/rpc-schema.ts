@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import type { MergedUsage } from "./types";
 
-const providerKind = z.enum([
+export const providerKind = z.enum([
   "claude",
   "codex",
   "pi",
@@ -73,9 +73,10 @@ export const mergedUsageSchema = z.object({
     }).strict(),
   ),
   costQuality: z.object({
-    providerReportedShare: z.number(),
-    modelPricedShare: z.number(),
-    unpricedShare: z.number(),
+    reportedUsd: z.number(),
+    estimatedUsd: z.number(),
+    unpricedTokens: z.number(),
+    unpricedRecords: z.number().int(),
     cacheSavingsUsd: z.number(),
   }).strict(),
   sources: z.array(

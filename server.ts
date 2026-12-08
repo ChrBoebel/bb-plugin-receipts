@@ -1,7 +1,7 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-import { isValidTimeZone, makeWindow } from "./lib/format";
+import { inclusiveDayCount, isValidTimeZone, makeWindow } from "./lib/format";
 import { RECEIPTS_DATA_DIR } from "./lib/plugin-data";
 import {
   applyEnvironmentThreads,
@@ -10,7 +10,7 @@ import {
   environmentIdFromProjectRow,
   finalizeProjectRows,
 } from "./lib/projects";
-import { mergedUsageSchema } from "./lib/rpc-schema";
+import { mergedUsageSchema, providerKind } from "./lib/rpc-schema";
 import { UsageScanner } from "./lib/scan";
 import type { MergedUsage, ProjectTotals } from "./lib/types";
 
@@ -43,10 +43,16 @@ export const rpcContract = defineRpcContract({
         sinceDay: daySchema,
         untilDay: daySchema,
         force: z.boolean().optional(),
+        refresh: z.boolean().optional(),
+        provider: providerKind.optional(),
       })
       .strict()
       .refine((value) => value.sinceDay <= value.untilDay, {
         message: "sinceDay must be on or before untilDay",
+        path: ["sinceDay"],
+      })
+      .refine((value) => inclusiveDayCount(value.sinceDay, value.untilDay) <= 90, {
+        message: "Choose up to 90 days",
         path: ["sinceDay"],
       }),
     output: mergedUsageSchema,
@@ -237,12 +243,14 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.rpc.register(rpcContract, {
-    async getUsage({ sinceDay, untilDay, timeZone, force }) {
+    async getUsage({ sinceDay, untilDay, timeZone, force, refresh, provider }) {
       const { merged } = await scanner.readSummary({
         sinceDay,
         untilDay,
         timeZone,
         force: force === true,
+        refresh: refresh === true,
+        provider,
         cursor: await cursorOptions(),
       });
       return resolveUsage(merged);
@@ -298,7 +306,10 @@ export default async function plugin(bb: BbPluginApi) {
 
       const lines = [
         `Usage ${sinceDay} to ${untilDay}`,
-        `Raw token cost: $${merged.costUsd.toFixed(2)}`,
+        `Token cost: $${merged.costUsd.toFixed(2)} ($${merged.costQuality.estimatedUsd.toFixed(2)} estimated)`,
+        ...(merged.costQuality.unpricedRecords > 0
+          ? [`Unpriced: ${merged.costQuality.unpricedTokens} tokens`]
+          : []),,
         ...(cursorWarning ? [cursorWarning] : []),
         ...visibleProviders.map(
           (provider) =>

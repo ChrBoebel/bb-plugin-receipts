@@ -17,15 +17,17 @@ import type {
  *     reject malformed Codex cache splits.
  * v6: persist workspace cwd / projectPath on each record.
  * v7: resolve Hermes ACP and subagent working directories.
+ * v8: preserve Claude cache TTL and deduplicate Codex cumulative usage.
  */
-export const USAGE_SCAN_CACHE_VERSION = 7 as const;
+export const USAGE_SCAN_CACHE_VERSION = 8 as const;
 
 /**
  * v4: homogeneous pricing-source buckets; v5: include projectPath;
  * v6: Cursor; v7: Cursor auth path; v8: Hermes and OpenCode SQLite sources;
  * v9: Hermes ACP and subagent project attribution.
+ * v10: Claude request deduplication and tiered pricing.
  */
-export const USAGE_BASE_CACHE_VERSION = 9 as const;
+export const USAGE_BASE_CACHE_VERSION = 11 as const;
 
 export interface CachedFile {
   size: number;
@@ -49,6 +51,7 @@ type SerializedRecord = readonly [
   dedupeKey: string | null,
   reportedCostUsd: number | null,
   projectIndex: number,
+  cacheCreation1hTokens: number,
 ];
 
 interface SerializedFile {
@@ -107,6 +110,7 @@ export function encodeScanCache(cache: ScanCache): SerializedCache {
         record.dedupeKey,
         record.reportedCostUsd,
         intern(paths, pathIndex, record.projectPath),
+        record.cacheCreation1hTokens ?? 0,
       ]),
     };
   }
@@ -157,7 +161,7 @@ export function decodeScanCache(document: unknown): ScanCache {
     const records: UsageRecord[] = [];
     let corrupt = false;
     for (const row of entry.r) {
-      if (!Array.isArray(row) || row.length !== 11) {
+      if (!Array.isArray(row) || row.length !== 12) {
         corrupt = true;
         break;
       }
@@ -173,6 +177,7 @@ export function decodeScanCache(document: unknown): ScanCache {
         dedupeKey,
         reportedCostUsd,
         projectIdx,
+        cacheCreation1hTokens,
       ] = row as unknown as SerializedRecord;
       const model = typeof modelIdx === "number" ? models[modelIdx] : undefined;
       if (
@@ -184,6 +189,9 @@ export function decodeScanCache(document: unknown): ScanCache {
         !isNonNegativeFiniteNumber(uncached) ||
         !isNonNegativeFiniteNumber(cached) ||
         !isNonNegativeFiniteNumber(cacheCreation) ||
+        !Number.isSafeInteger(cacheCreation1hTokens) ||
+        cacheCreation1hTokens < 0 ||
+        cacheCreation1hTokens > cacheCreation ||
         !isNonNegativeFiniteNumber(output) ||
         !isNonNegativeFiniteNumber(reasoning) ||
         reasoning > output ||
@@ -211,6 +219,7 @@ export function decodeScanCache(document: unknown): ScanCache {
         },
         reportedCostUsd:
           typeof reportedCostUsd === "number" ? reportedCostUsd : null,
+        cacheCreation1hTokens,
         dedupeKey: typeof dedupeKey === "string" ? dedupeKey : null,
       });
     }
@@ -459,9 +468,10 @@ function isUsageBucket(value: unknown): value is UsageBucket {
     typeof bucket.projectPath === "string" &&
     isTokenTotals(bucket.totals) &&
     isNonNegativeFiniteNumber(bucket.costUsd) &&
-    isNonNegativeFiniteNumber(bucket.cacheSavingsUsd) &&
+    Number.isFinite(bucket.cacheSavingsUsd) &&
     (bucket.costSource === "providerReported" ||
       bucket.costSource === "modelPriced" ||
+      bucket.costSource === "sourceEstimated" ||
       bucket.costSource === "unpriced") &&
     isNonNegativeInteger(bucket.records) &&
     isNonNegativeInteger(bucket.unpricedRecords) &&
