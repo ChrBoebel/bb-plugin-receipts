@@ -12,7 +12,7 @@ export function usageCsv(usage: MergedUsage): string {
   const { costQuality, pricing } = usage;
   const byDay = new Map(usage.daily.map((day) => [day.day, day]));
   const rows: Array<Array<string | number>> = [
-    ["Scope", "Name", "Provider", "USD", "Tokens", "From", "To", "Time zone", "Rate source", "Rates fetched"],
+    ["Scope", "Name", "Provider", "USD", "Tokens", "From", "To", "Time zone", "Rate source", "Rates fetched", "Machine"],
     ["Total", "", "", usage.costUsd, usage.totalTokens],
     ["Cost", "Reported", "", costQuality.reportedUsd, ""],
     ["Cost", "Estimated", "", costQuality.estimatedUsd, ""],
@@ -24,9 +24,13 @@ export function usageCsv(usage: MergedUsage): string {
     ...enumerateDays(usage.sinceDay, usage.untilDay).map((day) =>
       ["Day", day, "", byDay.get(day)?.costUsd ?? 0, byDay.get(day)?.totalTokens ?? 0]),
   ];
+  const machineNames = new Map(usage.hosts.map((host) => [host.id, host.name]));
+  const projectMachines = usage.projects.map((project) => machineNames.get(project.hostId ?? "") ?? "");
+  let projectIndex = 0;
   return rows.map((row, index) => {
     const cells = index === 0 ? row : [
       ...row, usage.sinceDay, usage.untilDay, usage.timeZone, pricing.source, pricing.fetchedAt ?? "",
+      row[0] === "Project" ? projectMachines[projectIndex++] : "",
     ];
     return cells.map(csvCell).join(",");
   }).join("\r\n") + "\r\n";

@@ -1,61 +1,33 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-import { inclusiveDayCount, isValidTimeZone, makeWindow } from "./lib/format";
-import { RECEIPTS_DATA_DIR } from "./lib/plugin-data";
-import {
-  applyEnvironmentThreads,
-  applyProjectCatalog,
-  catalogFromBbProjects,
-  environmentIdFromProjectRow,
-  finalizeProjectRows,
-} from "./lib/projects";
-import { mergedUsageSchema, providerKind } from "./lib/rpc-schema";
-import { UsageScanner } from "./lib/scan";
-import type { MergedUsage, ProjectTotals } from "./lib/types";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { makeWindow } from "./lib/format";
+import { hostContract, usageInputFields, validRange } from "./lib/host-contract";
+import { machineKey, RECEIPTS_DATA_DIR } from "./lib/plugin-data";
+import { applyProjectCatalog, catalogFromBbProjects, environmentIdFromProjectRow, finalizeProjectRows } from "./lib/projects";
+import { mergedUsageSchema, threadUsageSchema } from "./lib/rpc-schema";
+import { mergeSummary, UsageScanner, type ReadSummaryOptions } from "./lib/scan";
+import { resolveThreadUsage } from "./lib/thread-usage";
+import type { MergedUsage, UsageBucket, UsageHost, UsageSummary } from "./lib/types";
 
 const RECEIPTS_COMMAND = "bb receipts show [--days 7|30|90] [--force]";
-
-const daySchema = z
-  .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/)
-  .refine(
-    (value) => {
-      const parsed = new Date(`${value}T00:00:00.000Z`);
-      return (
-        !Number.isNaN(parsed.getTime()) &&
-        parsed.toISOString().slice(0, 10) === value
-      );
-    },
-    { message: "Invalid calendar date" },
-  );
+const LOCAL = "local";
+const scopeFields = { ...usageInputFields, hostId: z.string().min(1).max(128).optional() };
 
 export const rpcContract = defineRpcContract({
   getUsage: {
-    input: z
-      .object({
-        timeZone: z
-          .string()
-          .min(1)
-          .refine((value) => isValidTimeZone(value), {
-            message: "Invalid IANA time zone",
-          }),
-        sinceDay: daySchema,
-        untilDay: daySchema,
-        force: z.boolean().optional(),
-        refresh: z.boolean().optional(),
-        provider: providerKind.optional(),
-      })
-      .strict()
-      .refine((value) => value.sinceDay <= value.untilDay, {
-        message: "sinceDay must be on or before untilDay",
-        path: ["sinceDay"],
-      })
-      .refine((value) => inclusiveDayCount(value.sinceDay, value.untilDay) <= 90, {
-        message: "Choose up to 90 days",
-        path: ["sinceDay"],
-      }),
+    input: z.object(scopeFields).strict().refine(validRange, "Choose up to 90 days"),
     output: mergedUsageSchema,
+  },
+  getThreads: {
+    input: z.object({
+      ...scopeFields,
+      projectPath: z.string().max(16384),
+      projectHostId: z.string().min(1).max(128),
+    }).strict().refine(validRange, "Choose up to 90 days"),
+    output: z.array(threadUsageSchema),
   },
 });
 
@@ -101,97 +73,6 @@ function parseCliOptions(argv: readonly string[]): UsageCliOptions {
   return { days, force };
 }
 
-async function attachEnvironmentThreads(
-  bb: BbPluginApi,
-  rows: ProjectTotals[],
-): Promise<ProjectTotals[]> {
-  const envIds = [
-    ...new Set(
-      rows
-        .map((row) => environmentIdFromProjectRow(row))
-        .filter((id): id is string => id !== null),
-    ),
-  ];
-  if (envIds.length === 0) return rows;
-
-  const projectIds = new Set<string>();
-  await Promise.all(
-    envIds.map(async (environmentId) => {
-      try {
-        const environment = await bb.sdk.environments.get({ environmentId });
-        projectIds.add(environment.projectId);
-      } catch {
-        // Destroyed environments stay unlabeled.
-      }
-    }),
-  );
-  if (projectIds.size === 0) return applyEnvironmentThreads(rows, new Map());
-
-  const threadsByEnv = new Map<
-    string,
-    { threadId: string; title: string; attention: number; archived: boolean }
-  >();
-  await Promise.all(
-    [...projectIds].map(async (projectId) => {
-      try {
-        const listed = await listProjectThreads(bb, projectId);
-        for (const thread of listed) {
-          if (!thread.environmentId || thread.deletedAt !== null) continue;
-          const title = thread.title || thread.titleFallback;
-          if (!title) continue;
-          const next = {
-            threadId: thread.id,
-            title,
-            attention: thread.latestAttentionAt,
-            archived: thread.archivedAt !== null,
-          };
-          const current = threadsByEnv.get(thread.environmentId);
-          if (current && !isPreferredThread(next, current)) continue;
-          threadsByEnv.set(thread.environmentId, next);
-        }
-      } catch {
-        // Thread list failures must not blank Model / Day / Project.
-      }
-    }),
-  );
-
-  return applyEnvironmentThreads(rows, threadsByEnv);
-}
-
-const THREAD_PAGE_SIZE = 200;
-const THREAD_PAGE_CAP = 2000;
-
-async function listProjectThreads(
-  bb: BbPluginApi,
-  projectId: string,
-) {
-  const out: Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>> = [];
-  for (const archived of [false, true] as const) {
-    let offset = 0;
-    while (offset < THREAD_PAGE_CAP) {
-      const page = await bb.sdk.threads.list({
-        projectId,
-        includeHidden: true,
-        ...(archived ? { archived: true } : {}),
-        limit: THREAD_PAGE_SIZE,
-        offset,
-      });
-      out.push(...page);
-      if (page.length < THREAD_PAGE_SIZE) break;
-      offset += page.length;
-    }
-  }
-  return out;
-}
-
-function isPreferredThread(
-  next: { archived: boolean; attention: number },
-  current: { archived: boolean; attention: number },
-): boolean {
-  if (next.archived !== current.archived) return !next.archived;
-  return next.attention > current.attention;
-}
-
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     cursorEnabled: {
@@ -223,37 +104,141 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
-  async function resolveUsage(merged: MergedUsage): Promise<MergedUsage> {
-    let catalog: ReturnType<typeof catalogFromBbProjects> = [];
-    try {
-      catalog = catalogFromBbProjects(
-        await bb.sdk.projects.list({ includePersonal: true }),
-      );
-    } catch {
-      // Folder-name merge still runs without a live project list.
+  const hostClient = bb.hosts.experimental_client({ contract: hostContract });
+  const identity = machineKey().catch(() => undefined);
+  const localHostId = readFile(join(bb.server.experimental_dataDir, "host-id"), "utf8")
+    .then((id) => id.trim()).catch(() => "");
+  let machines: UsageHost[] = [];
+
+  async function resolveProjects(merged: MergedUsage, localId: string): Promise<MergedUsage> {
+    const catalog = await bb.sdk.projects.list({ includePersonal: true })
+      .then(catalogFromBbProjects).catch(() => []);
+    const pathsByEnvironment = new Map<string, string>();
+    const environmentIds = new Set(merged.projects.map(environmentIdFromProjectRow)
+      .filter((id): id is string => id !== null));
+    const envs = [...environmentIds];
+    for (let start = 0; start < envs.length; start += 12) {
+      await Promise.all(envs.slice(start, start + 12).map(async (environmentId) => {
+        try {
+          const environment = await bb.sdk.environments.get({ environmentId });
+          pathsByEnvironment.set(environmentId, environment.projectId);
+        } catch {
+          // Archived usage can outlive a workspace.
+        }
+      }));
     }
-    const projects = applyProjectCatalog(merged.projects, catalog);
-    return {
-      ...merged,
-      projects: finalizeProjectRows(
-        await attachEnvironmentThreads(bb, projects),
-        merged.costUsd,
-      ),
+    const projects = merged.hosts.flatMap((host) => {
+      const expectedId = host.id === LOCAL ? localId : host.id;
+      const hostCatalog = catalog.map((project) => ({
+        ...project,
+        paths: project.hostPaths?.filter((source) => source.hostId === expectedId ||
+          (!source.hostId && host.id === LOCAL)).map((source) => source.path) ?? [],
+      }));
+      const rows = merged.projects.filter((row) => row.hostId === host.id).map((row) => ({
+        ...row,
+        projectId: pathsByEnvironment.get(environmentIdFromProjectRow(row) ?? ""),
+      }));
+      return applyProjectCatalog(rows, hostCatalog, host.id === LOCAL);
+    });
+    return { ...merged, projects: finalizeProjectRows(projects, merged.costUsd) };
+  }
+
+  async function readUsage(input: ReadSummaryOptions & { hostId?: string }): Promise<{
+    merged: MergedUsage; buckets: UsageBucket[];
+  }> {
+    const { hostId, ...window } = input;
+    const [listed, localKey, localId] = await Promise.all([
+      bb.sdk.hosts.list({ type: "persistent" }).catch(() => null),
+      identity,
+      localHostId,
+    ]);
+    if (listed) {
+      machines = listed.filter((host) => host.id !== localId && host.lifecycle.phase !== "destroyed")
+        .map((host) => ({ id: host.id, name: host.name,
+          status: host.status === "connected" && host.lifecycle.phase === "active" ? "available" : "offline" }));
+    }
+    const hosts: UsageHost[] = [
+      { id: LOCAL, name: listed?.find((host) => host.id === localId)?.name ?? "This machine", status: "available" },
+      ...machines.map((host) => ({ ...host, status: listed ? host.status : "unavailable" as const })),
+    ];
+    const eligible = hosts.filter((host) => host.status === "available" && (!hostId || host.id === hostId));
+    const readLocal = eligible.some((host) => host.id === LOCAL)
+      ? cursorOptions().then((cursor) => scanner.readSummary({ ...window, cursor }))
+      : Promise.resolve(null);
+    const remotes = eligible.filter((host) => host.id !== LOCAL);
+    const remoteSummaries: Array<{ host: UsageHost; key: string; summary: UsageSummary }> = [];
+    const remoteRead = (async () => {
+      for (let start = 0; start < remotes.length; start += 6) {
+        const batch = await Promise.all(remotes.slice(start, start + 6).map(async (host) => {
+          try {
+            const response = await hostClient.call("readUsage", {
+              ...window, ...(localKey ? { excludeMachineKey: localKey } : {}),
+            }, { hostId: host.id, timeoutMs: 50_000 });
+            if (response.summary) return { host, key: response.machineKey, summary: response.summary };
+            if (hostId === host.id) {
+              const { summary } = await scanner.readSummary({ ...window, cursor: await cursorOptions() });
+              return { host, key: response.machineKey, summary };
+            }
+            hosts.splice(hosts.indexOf(host), 1);
+          } catch {
+            host.status = "unavailable";
+          }
+          return null;
+        }));
+        for (const entry of batch) if (entry) remoteSummaries.push(entry);
+      }
+    })();
+    const [local] = await Promise.all([readLocal, remoteRead]);
+    const summaries = local ? [{ host: hosts[0], key: localKey ?? LOCAL, summary: local.summary }] : [];
+    const seen = new Set(summaries.map(({ key }) => key));
+    for (const entry of remoteSummaries) {
+      if (!seen.has(entry.key)) summaries.push(entry);
+      else hosts.splice(hosts.indexOf(entry.host), 1);
+      seen.add(entry.key);
+    }
+    const buckets = summaries.flatMap(({ host, summary }) =>
+      summary.buckets.map((bucket) => ({ ...bucket, hostId: host.id })));
+    const sources = summaries.flatMap(({ host, summary }) =>
+      summary.sources.map((source) => ({ ...source, hostId: host.id })));
+    const first = summaries[0]?.summary;
+    const summary: UsageSummary = {
+      sinceDay: input.sinceDay,
+      untilDay: input.untilDay,
+      timeZone: input.timeZone,
+      readAt: first?.readAt ?? new Date().toISOString(),
+      buckets,
+      sources,
+      pricing: first?.pricing ?? { status: "unavailable", source: "", fetchedAt: null, knownModels: 0 },
+      scanDurationMs: Math.max(0, ...summaries.map(({ summary }) => summary.scanDurationMs)),
+      sessions: summaries.reduce((count, { summary }) => count + summary.sessions, 0),
     };
+    const merged = await resolveProjects({
+      ...mergeSummary(summary), hosts,
+      ...(local ? { cache: local.merged.cache } : {}),
+    }, localId);
+    return { merged, buckets };
   }
 
   bb.rpc.register(rpcContract, {
-    async getUsage({ sinceDay, untilDay, timeZone, force, refresh, provider }) {
-      const { merged } = await scanner.readSummary({
-        sinceDay,
-        untilDay,
-        timeZone,
-        force: force === true,
-        refresh: refresh === true,
-        provider,
-        cursor: await cursorOptions(),
-      });
-      return resolveUsage(merged);
+    async getUsage(input) {
+      return (await readUsage(input)).merged;
+    },
+    async getThreads({ projectPath, projectHostId, hostId: _host, ...input }) {
+      const { merged, buckets } = await readUsage({ ...input, hostId: projectHostId });
+      const project = merged.projects.find((row) => row.hostId === projectHostId && row.projectPath === projectPath);
+      if (!project) return [];
+      if (projectHostId === LOCAL || buckets.some((bucket) => bucket.sessionId.length > 0)) {
+        return resolveThreadUsage(bb, buckets, project);
+      }
+      const paths = project.paths ?? [project.projectPath];
+      const scoped: UsageBucket[] = [];
+      for (let offset = 0; offset < paths.length; offset += 1000) {
+        const response = await hostClient.call("readUsage", {
+          ...input, force: false, refresh: false, projectPaths: paths.slice(offset, offset + 1000),
+        }, { hostId: projectHostId, timeoutMs: 50_000 });
+        for (const bucket of response.summary?.buckets ?? []) scoped.push({ ...bucket, hostId: projectHostId });
+      }
+      return resolveThreadUsage(bb, scoped, project);
     },
   });
 
@@ -275,14 +260,12 @@ export default async function plugin(bb: BbPluginApi) {
         return { exitCode: 2, stderr: `${options.error}\n` };
       }
       const { sinceDay, untilDay, timeZone } = makeWindow(options.days);
-      const { merged: scanned } = await scanner.readSummary({
+      const { merged } = await readUsage({
         sinceDay,
         untilDay,
         timeZone,
         force: options.force,
-        cursor: await cursorOptions(),
       });
-      const merged = await resolveUsage(scanned);
       const cursorSource = merged.sources.find(
         (source) => source.provider === "cursor",
       );
@@ -309,8 +292,10 @@ export default async function plugin(bb: BbPluginApi) {
         `Token cost: $${merged.costUsd.toFixed(2)} ($${merged.costQuality.estimatedUsd.toFixed(2)} estimated)`,
         ...(merged.costQuality.unpricedRecords > 0
           ? [`Unpriced: ${merged.costQuality.unpricedTokens} tokens`]
-          : []),,
+          : []),
         ...(cursorWarning ? [cursorWarning] : []),
+        ...merged.hosts.filter((host) => host.status !== "available")
+          .map((host) => `  ${host.name}: ${host.status}`),
         ...visibleProviders.map(
           (provider) =>
             `  ${provider.provider}: $${provider.costUsd.toFixed(2)} (${provider.totalTokens} tokens)`,

@@ -13,6 +13,7 @@ interface ProjectCatalogEntry {
   name: string;
   kind: "personal" | "standard";
   paths: readonly string[];
+  hostPaths?: readonly { hostId?: string | null; path: string }[];
 }
 
 function normalizeProjectPath(path: string): string {
@@ -89,13 +90,14 @@ export function catalogFromBbProjects(
     id: string;
     name: string;
     kind: string;
-    sources: readonly { path: string }[];
+    sources: readonly { hostId?: string | null; path: string }[];
   }[],
 ): ProjectCatalogEntry[] {
   return projects.map((project) => ({
     id: project.id,
     name: project.name,
     kind: project.kind === "personal" ? "personal" : "standard",
+    hostPaths: project.sources,
     paths: project.sources
       .map((source) => normalizeProjectPath(source.path))
       .filter((path) => path.length > 0),
@@ -127,11 +129,13 @@ function addProjectTotals(target: ProjectTotals, row: ProjectTotals): void {
   target.costUsd += row.costUsd;
   target.totalTokens += row.totalTokens;
   target.records += row.records;
+  target.paths?.push(row.projectPath);
 }
 
 export function applyProjectCatalog(
   rows: readonly ProjectTotals[],
   catalog: readonly ProjectCatalogEntry[],
+  local = true,
 ): ProjectTotals[] {
   const merged = new Map<string, ProjectTotals>();
   const codexRoot = normalizeProjectPath(
@@ -146,6 +150,7 @@ export function applyProjectCatalog(
       } else {
         merged.set(CURSOR_ACCOUNT_PROJECT_PATH, {
           ...row,
+          paths: [row.projectPath],
           project: "Cursor (account)",
           projectPath: CURSOR_ACCOUNT_PROJECT_PATH,
           threadId: null,
@@ -153,13 +158,15 @@ export function applyProjectCatalog(
       }
       continue;
     }
-    if (codexRoot.length > 0 && pathEqualsOrUnder(row.projectPath, codexRoot)) {
+    if (local && codexRoot.length > 0 && pathEqualsOrUnder(row.projectPath, codexRoot)) {
       const existing = merged.get(CODEX_CHATS_KEY);
       if (existing) {
         addProjectTotals(existing, row);
         continue;
       }
       merged.set(CODEX_CHATS_KEY, {
+        ...(row.hostId ? { hostId: row.hostId } : {}),
+        paths: [row.projectPath],
         project: CODEX_CHATS_LABEL,
         projectPath: codexRoot,
         threadId: null,
@@ -173,7 +180,7 @@ export function applyProjectCatalog(
 
     const projectPath = normalizeProjectPath(row.projectPath);
     const folder = fallbackProjectName(projectPath);
-    const match = matchProjectCatalog(projectPath, catalog);
+    const match = catalog.find((project) => project.id === row.projectId) ?? matchProjectCatalog(projectPath, catalog);
     const key = match ? `project:${match.id}` : `path:${projectPath}`;
     const existing = merged.get(key);
     if (existing) {
@@ -181,6 +188,9 @@ export function applyProjectCatalog(
       continue;
     }
     merged.set(key, {
+      ...(row.hostId ? { hostId: row.hostId } : {}),
+      ...(match ? { projectId: match.id } : {}),
+      paths: [row.projectPath],
       project: match?.name ?? folder,
       projectPath: match?.paths[0] ?? projectPath,
       threadId: null,
@@ -215,7 +225,7 @@ export function environmentIdFromProjectRow(row: {
   project: string;
   projectPath: string;
 }): string | null {
-  if (isBbManagedWorktreePath(row.projectPath)) return null;
+  if (isBbManagedWorktreePath(row.projectPath)) return row.projectPath.split(NodePath.sep).find((part) => ENV_ID_RE.test(part)) ?? null;
   const fromWorkspace = environmentIdFromPersonalWorkspace(row.projectPath);
   if (fromWorkspace) return fromWorkspace;
   if (ENV_ID_RE.test(row.project)) return row.project;

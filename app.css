@@ -94,3 +94,7 @@
     min-height: 44px;
   }
 }
+
+.receipts-page .receipt-host {
+  max-width: min(100%, 14rem);
+}

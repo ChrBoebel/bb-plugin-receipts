@@ -2,7 +2,7 @@
 
 Compare usage from Claude Code, Codex, Hermes Agent, OpenCode, Pi and optional
 Cursor in the Usage sidebar panel. Choose a date range, compare it with the
-previous period, or export CSV. Select a day to see its models and projects.
+previous period, or export CSV. Filter by machine and open a project to see its threads.
 
 ## Cost meaning
 
@@ -12,9 +12,9 @@ included models. Cursor usage is account-level.
 
 ## Data and requirements
 
-Requires bb 0.41 or newer. Git installs need npm. Reads usage from the machine
-running the bb server; enrolled remote hosts are not scanned. Hermes and
-OpenCode databases are opened read-only. Parsed usage is cached locally.
+Requires bb 0.51 or newer. Reads usage from the BB server and connected enrolled
+machines. Hermes and OpenCode databases are opened read-only. Parsed usage is
+cached on each machine.
 
 Cursor is opt-in in plugin settings and requires a signed-in Cursor desktop
 installation plus access to Cursor's dashboard service. Its dashboard endpoint

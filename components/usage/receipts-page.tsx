@@ -3,7 +3,7 @@ import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import { ReloadIcon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import type { rpcContract } from "../../server";
-import type { MergedUsage, UsageChartMetric, UsageProviderKind } from "../../lib/types";
+import type { MergedUsage, ProjectTotals, ThreadUsage, UsageChartMetric, UsageProviderKind } from "../../lib/types";
 import { totalInputTokens } from "../../lib/types";
 import {
   enumerateDays, formatCount, formatDayShort, formatPercent, formatTokens,
@@ -36,6 +36,8 @@ function downloadCsv(data: MergedUsage) {
 
 export function ReceiptsPage() {
   const rpc = useRpc<typeof rpcContract>();
+  const [hostId, setHostId] = useState("");
+  const [dataHost, setDataHost] = useState("");
   const [windowDays, setWindowDays] = useState<7 | 30 | 90>(30);
   const [todayVersion, setTodayVersion] = useState(0);
   const [custom, setCustom] = useState<UsageWindow | null>(null);
@@ -73,19 +75,20 @@ export function ReceiptsPage() {
     setError(false);
     void rpc.call("getUsage", {
       sinceDay, untilDay, timeZone,
+      ...(hostId ? { hostId } : {}),
       force: mode === "rebuild",
       refresh: mode === "refresh",
     }).then((result) => {
-      if (!ignore) setData(result);
+      if (!ignore) { setData(result); setDataHost(hostId); }
     }).catch(() => {
       if (!ignore) setError(true);
     }).finally(() => {
       if (!ignore) setPending(false);
     });
     return () => { ignore = true; };
-  }, [rpc, sinceDay, untilDay, timeZone, refresh]);
+  }, [rpc, sinceDay, untilDay, timeZone, refresh, hostId]);
 
-  const current = sameWindow(data, window) ? data : null;
+  const current = dataHost === hostId && sameWindow(data, window) ? data : null;
   const previousWindow = useMemo(() => ({
     sinceDay: shiftDay(sinceDay, -inclusiveDayCount(sinceDay, untilDay)),
     untilDay: shiftDay(sinceDay, -1),
@@ -96,16 +99,16 @@ export function ReceiptsPage() {
     if (!compare || !current) return;
     let ignore = false;
     setComparisonError(false);
-    void rpc.call("getUsage", previousWindow).then((result) => {
+    void rpc.call("getUsage", { ...previousWindow, ...(hostId ? { hostId } : {}) }).then((result) => {
       if (!ignore) setComparison(result);
     }).catch(() => {
       if (!ignore) setComparisonError(true);
     });
     return () => { ignore = true; };
-  }, [rpc, compare, current, previousWindow]);
+  }, [rpc, compare, current, previousWindow, hostId]);
 
   const selectedDay = day >= sinceDay && day <= untilDay ? day : "";
-  const scope = JSON.stringify([sinceDay, untilDay, timeZone, selectedDay, provider, current?.readAt]);
+  const scope = JSON.stringify([sinceDay, untilDay, timeZone, selectedDay, provider, hostId, current?.readAt]);
   useEffect(() => {
     if (!current || (breakdown === "day") || (!selectedDay && !provider)) return;
     let ignore = false;
@@ -113,31 +116,55 @@ export function ReceiptsPage() {
       sinceDay: selectedDay || sinceDay,
       untilDay: selectedDay || untilDay,
       timeZone,
-      provider: provider || undefined,
+      ...(provider ? { provider } : {}),
+      ...(hostId ? { hostId } : {}),
     }).then((result) => {
       if (!ignore) setDetail({ key: scope, data: result });
     }).catch(() => {
       if (!ignore) setDetail({ key: scope, data: null });
     });
     return () => { ignore = true; };
-  }, [rpc, current, breakdown, selectedDay, provider, sinceDay, untilDay, timeZone, scope]);
+  }, [rpc, current, breakdown, selectedDay, provider, sinceDay, untilDay, timeZone, scope, hostId]);
 
   const days = useMemo(() => enumerateDays(sinceDay, untilDay), [sinceDay, untilDay]);
   const scoped = !selectedDay && !provider ? current : detail?.key === scope ? detail.data : null;
   const detailError = detail?.key === scope && detail.data === null;
   const visibleProviders = useMemo(() => data?.providers.filter((entry) => entry.records > 0)
     .map((entry) => entry.provider) ?? [], [data]);
-  const incomplete = data?.pricing.status === "unavailable" || data?.sources.some((source) =>
+  const hostNames = useMemo(() => new Map(data?.hosts?.map((host) => [host.id, host.name])), [data]);
+  const incomplete = data?.hosts?.some((host) => (!hostId || hostId === host.id) && host.status !== "available") ||
+    data?.pricing.status === "unavailable" || data?.sources.some((source) =>
     source.status === "failed" || source.status === "partial" ||
     (source.provider === "cursor" && source.path !== "(disabled)" && source.status === "missing"));
-  const previous = sameWindow(comparison, previousWindow) ? comparison : null;
+  const previous = current && sameWindow(comparison, previousWindow) ? comparison : null;
+  const [project, setProject] = useState<ProjectTotals | null>(null);
+  const [threads, setThreads] = useState<{ key: string; rows: ThreadUsage[] | null } | null>(null);
+  const projectScope = JSON.stringify([scope, project?.hostId, project?.projectPath]);
+  useEffect(() => {
+    if (!project?.hostId || !current || breakdown !== "project") return;
+    let ignore = false;
+    void rpc.call("getThreads", {
+      sinceDay: selectedDay || sinceDay,
+      untilDay: selectedDay || untilDay,
+      timeZone,
+      projectHostId: project.hostId,
+      projectPath: project.projectPath,
+      ...(provider ? { provider } : {}),
+    }).then((rows) => {
+      if (!ignore) setThreads({ key: projectScope, rows });
+    }).catch(() => {
+      if (!ignore) setThreads({ key: projectScope, rows: null });
+    });
+    return () => { ignore = true; };
+  }, [rpc, project, projectScope, current, breakdown, provider, selectedDay, sinceDay, untilDay, timeZone]);
   const refreshUsage = (mode: Refresh["mode"]) =>
     setRefresh((request) => ({ id: request.id + 1, mode }));
   const chooseDay = (next: string) => {
     setDay(next);
+    setProject(null);
     if (next && breakdown === "day") setBreakdown("model");
   };
-  const resetFilters = () => { setDay(""); setProvider(""); };
+  const resetFilters = () => { setDay(""); setProvider(""); setProject(null); };
 
   return (
     <div className="receipts-page h-full min-h-0 overflow-auto bg-background text-foreground">
@@ -151,6 +178,21 @@ export function ReceiptsPage() {
                 {size} days
               </button>
             ))}
+            {(data?.hosts?.length ?? 0) > 1 && (
+              <select className="receipt-control receipt-host" aria-label="Filter by machine" value={hostId}
+                onChange={(event) => {
+                  setHostId(event.target.value);
+                  setComparison(null);
+                  resetFilters();
+                }}>
+                <option value="">All machines</option>
+                {data?.hosts.map((host) => (
+                  <option key={host.id} value={host.id}>
+                    {host.name}{host.status !== "available" ? ` (${host.status})` : ""}
+                  </option>
+                ))}
+              </select>
+            )}
             <DateRange window={window} latestDay={preset.untilDay}
               apply={(range) => { setCustom(range); resetFilters(); }} />
           </div>
@@ -233,7 +275,7 @@ export function ReceiptsPage() {
                 <div className="flex flex-wrap gap-1" role="group" aria-label="Breakdown">
                   {(Object.keys(BREAKDOWNS) as Breakdown[]).map((key) => (
                     <button key={key} type="button" className="receipt-control" aria-pressed={breakdown === key}
-                      onClick={() => setBreakdown(key)}>{BREAKDOWNS[key]}</button>
+                      onClick={() => { setBreakdown(key); setProject(null); }}>{BREAKDOWNS[key]}</button>
                   ))}
                 </div>
                 {breakdown !== "day" && (
@@ -244,7 +286,7 @@ export function ReceiptsPage() {
                       {days.map((value) => <option key={value} value={value}>{formatDayShort(value)}</option>)}
                     </select>
                     <select className="receipt-control" aria-label="Filter by provider" value={provider}
-                      onChange={(event) => setProvider(event.target.value as UsageProviderKind | "")}>
+                      onChange={(event) => { setProvider(event.target.value as UsageProviderKind | ""); setProject(null); }}>
                       <option value="">All providers</option>
                       {visibleProviders.map((value) => <option key={value} value={value}>{PROVIDER_LABEL[value]}</option>)}
                     </select>
@@ -254,7 +296,14 @@ export function ReceiptsPage() {
               {breakdown === "day" && current ? (
                 <DayTable data={current} days={days} metric={metric} onSelect={chooseDay} />
               ) : breakdown !== "day" && scoped ? (
-                <BreakdownTable data={scoped} breakdown={breakdown} metric={metric} />
+                project && breakdown === "project" ? (
+                  <ThreadTable project={project} metric={metric}
+                    result={threads?.key === projectScope ? threads : null} onBack={() => setProject(null)} />
+                ) : (
+                  <BreakdownTable data={scoped} breakdown={breakdown} metric={metric}
+                    onProject={(row) => { setThreads(null); setProject(row); }}
+                    hostNames={hostId ? undefined : hostNames} />
+                )
               ) : (
                 <p className="min-h-24 py-3 text-sm text-muted-foreground" role="status">
                   {detailError ? "Breakdown unavailable" : "Loading…"}
@@ -268,9 +317,18 @@ export function ReceiptsPage() {
               </summary>
               <div className="grid gap-1.5 py-3 text-sm">
                 {data.sources.filter((source) => source.path !== "(disabled)").map((source) => (
-                  <div key={source.provider} className="flex flex-wrap justify-between gap-x-3">
-                    <span>{PROVIDER_LABEL[source.provider]}</span>
+                  <div key={JSON.stringify([source.hostId, source.provider])} className="flex flex-wrap justify-between gap-x-3">
+                    <span>{PROVIDER_LABEL[source.provider]}
+                      {!hostId && (data.hosts?.length ?? 0) > 1 && source.hostId && (
+                        <span className="ml-1.5 text-muted-foreground">{hostNames.get(source.hostId)}</span>
+                      )}
+                    </span>
                     <span className="text-muted-foreground">{sourceStatus(source, data)}</span>
+                  </div>
+                ))}
+                {data.hosts?.filter((host) => host.status !== "available" && (!hostId || host.id === hostId)).map((host) => (
+                  <div key={host.id} className="flex flex-wrap justify-between gap-x-3">
+                    <span>{host.name}</span><span className="text-muted-foreground">{host.status}</span>
                   </div>
                 ))}
                 <div className="flex flex-wrap justify-between gap-x-3">
@@ -383,14 +441,18 @@ function DayTable({ data, days, metric, onSelect }: {
   </tbody></table>;
 }
 
-function BreakdownTable({ data, breakdown, metric }: {
-  data: MergedUsage; breakdown: "model" | "project"; metric: UsageChartMetric;
+function BreakdownTable({ data, breakdown, metric, onProject, hostNames }: {
+  data: MergedUsage;
+  breakdown: "model" | "project";
+  metric: UsageChartMetric;
+  onProject: (project: ProjectTotals) => void;
+  hostNames?: Map<string, string>;
 }) {
-  const navigate = useBbNavigate();
   const rows = breakdown === "model" ? data.models.map((row) => ({
-    ...row, id: `${row.provider}:${row.model}`, name: row.model, threadId: null, path: "",
+    ...row, id: `${row.provider}:${row.model}`, name: row.model, path: "", projectRow: null,
   })) : data.projects.map((row) => ({
-    ...row, id: row.projectPath, name: row.project, provider: null, path: row.projectPath,
+    ...row, id: JSON.stringify([row.hostId, row.projectPath]), name: row.project,
+    provider: null, path: row.projectPath, projectRow: row,
   }));
   rows.sort((a, b) => metric === "cost" ? b.costUsd - a.costUsd : b.totalTokens - a.totalTokens);
   if (!rows.length) return <p className="py-4 text-sm text-muted-foreground">No activity</p>;
@@ -403,12 +465,51 @@ function BreakdownTable({ data, breakdown, metric }: {
         <td>
           <div className="flex items-start gap-1.5 [overflow-wrap:anywhere]" title={row.path || row.name}>
             {row.provider && <ProviderMark provider={row.provider} className="mt-0.5 size-3.5 shrink-0" />}
-            {row.threadId ? <button className="text-left underline decoration-dotted" type="button"
-              onClick={() => row.threadId && navigate.toThread(row.threadId)}>{row.name}</button> : row.name}
+            {row.projectRow?.hostId ? (
+              <button className="text-left underline decoration-dotted" type="button"
+                onClick={() => row.projectRow && onProject(row.projectRow)}>{row.name}</button>
+            ) : row.name}
+            {row.projectRow?.hostId && (hostNames?.size ?? 0) > 1 && (
+              <span className="text-xs text-muted-foreground">{hostNames?.get(row.projectRow.hostId)}</span>
+            )}
           </div>
         </td>
         <td>{metric === "cost" ? formatUsd(row.costUsd) : formatCount(row.totalTokens)}</td>
       </tr>
     ))}
   </tbody></table>;
+}
+
+function ThreadTable({ project, metric, result, onBack }: {
+  project: ProjectTotals;
+  metric: UsageChartMetric;
+  result: { rows: ThreadUsage[] | null } | null;
+  onBack: () => void;
+}) {
+  const navigate = useBbNavigate();
+  const back = useRef<HTMLButtonElement>(null);
+  useEffect(() => { back.current?.focus(); }, [project]);
+  const rows = [...(result?.rows ?? [])].sort((a, b) =>
+    metric === "cost" ? b.costUsd - a.costUsd : b.totalTokens - a.totalTokens);
+  return (
+    <div>
+      <div className="mb-1 flex items-center gap-2 [overflow-wrap:anywhere]">
+        <button ref={back} type="button" className="receipt-control" onClick={onBack} aria-label="Back to projects">←</button>
+        <span className="min-w-0 text-sm font-medium">{project.project}</span>
+      </div>
+      {rows.length ? <table className="receipt-table"><thead><tr><th>Thread</th>
+        <th>{metric === "cost" ? "USD" : "Tokens"}</th></tr></thead><tbody>
+        {rows.map((row) => (
+          <tr key={row.id}><td className="[overflow-wrap:anywhere]">
+            {row.threadId ? <button className="text-left underline decoration-dotted" type="button"
+              onClick={() => row.threadId && navigate.toThread(row.threadId)}>{row.name}</button> : row.name}
+          </td><td>{metric === "cost" ? formatUsd(row.costUsd) : formatCount(row.totalTokens)}</td></tr>
+        ))}
+      </tbody></table> : (
+        <p className="py-3 text-sm text-muted-foreground" role="status">
+          {!result ? "Loading…" : result.rows ? "No thread data" : "Threads unavailable"}
+        </p>
+      )}
+    </div>
+  );
 }

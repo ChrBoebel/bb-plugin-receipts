@@ -3,7 +3,7 @@
 Track token usage and costs across Claude Code, Codex, Hermes Agent, OpenCode,
 Pi and Cursor in [bb](https://github.com/get-bb/bb).
 
-Requires bb `>= 0.41`. Git installs need `npm` on PATH.
+Requires bb `>= 0.51.0`.
 
 ## Install
 
@@ -37,18 +37,21 @@ bb receipts show [--days 7|30|90] [--force]
 
 - Usage panel with presets, custom dates, previous-period comparison and CSV export
 - Select a day in the chart or table to see models and projects for that day
+- Open a project to see usage by thread. Unmatched provider sessions remain visible.
+- Filter by machine or see usage from all connected enrolled machines
 - Project rows map to bb projects when possible; personal `env_*` workspaces
   link to their thread; `~/Documents/Codex/*` chats merge into **Unassociated
   Codex chats**; unmatched folders stay as their own rows
-- Durable on-disk caches — only re-parse transcripts whose size/mtime changed
+- Durable transcript checkpoints let growing logs resume at the last complete line
 - 7 / 30 / 90 day switches slice a warm 90-day base (no re-scan)
 - Cursor dashboard results are reused for 15 minutes and are invalidated when
   the auth database path changes
 
 ## Data sources
 
-Usage is read from the machine running the bb server, not from enrolled remote
-hosts.
+Usage is read locally on the BB server and on connected enrolled machines.
+Enrolled machines send usage totals, not transcript contents. Cursor is queried
+once from the BB server. Offline machines appear in Sources.
 
 | Provider     | Source                                                    | Cost                             |
 | ------------ | --------------------------------------------------------- | -------------------------------- |

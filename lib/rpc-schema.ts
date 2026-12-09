@@ -16,7 +16,38 @@ const providerAmount = z.object({
   totalTokens: z.number(),
 }).strict();
 
+export const usageSourceSchema = z.object({
+  hostId: z.string().optional(),
+  provider: providerKind,
+  path: z.string(),
+  status: z.enum(["ok", "missing", "partial", "failed"]),
+  scannedFiles: z.number().int(),
+  skippedFiles: z.number().int(),
+  distinctSessions: z.number().int(),
+  message: z.string().nullable(),
+}).strict();
+
+export const usagePricingSchema = z.object({
+  status: z.enum(["fresh", "cached", "unavailable"]),
+  source: z.string(),
+  fetchedAt: z.string().nullable(),
+  knownModels: z.number().int(),
+}).strict();
+
+export const threadUsageSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  threadId: z.string().nullable(),
+  costUsd: z.number(),
+  totalTokens: z.number(),
+}).strict();
+
 export const mergedUsageSchema = z.object({
+  hosts: z.array(z.object({
+    id: z.string(),
+    name: z.string(),
+    status: z.enum(["available", "offline", "unavailable"]),
+  }).strict()),
   costUsd: z.number(),
   uncachedInputTokens: z.number(),
   cachedInputTokens: z.number(),
@@ -49,6 +80,9 @@ export const mergedUsageSchema = z.object({
   projects: z.array(
     z.object({
       project: z.string(),
+      hostId: z.string().optional(),
+      projectId: z.string().optional(),
+      paths: z.array(z.string()).optional(),
       projectPath: z.string(),
       threadId: z.string().nullable(),
       costUsd: z.number(),
@@ -79,23 +113,8 @@ export const mergedUsageSchema = z.object({
     unpricedRecords: z.number().int(),
     cacheSavingsUsd: z.number(),
   }).strict(),
-  sources: z.array(
-    z.object({
-      provider: providerKind,
-      path: z.string(),
-      status: z.enum(["ok", "missing", "partial", "failed"]),
-      scannedFiles: z.number().int(),
-      skippedFiles: z.number().int(),
-      distinctSessions: z.number().int(),
-      message: z.string().nullable(),
-    }).strict(),
-  ),
-  pricing: z.object({
-    status: z.enum(["fresh", "cached", "unavailable"]),
-    source: z.string(),
-    fetchedAt: z.string().nullable(),
-    knownModels: z.number().int(),
-  }).strict(),
+  sources: z.array(usageSourceSchema),
+  pricing: usagePricingSchema,
   scanDurationMs: z.number().int(),
   sinceDay: z.string(),
   untilDay: z.string(),

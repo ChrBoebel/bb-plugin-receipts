@@ -14,7 +14,8 @@ execFileSync(process.execPath, [
   "--target", "ES2022", "--types", "node", "--strict",
 ], { stdio: "inherit" });
 
-const { UsageScanner } = require(path.join(compiled, "scan.js"));
+const { collapseSessionBuckets, UsageScanner } = require(path.join(compiled, "scan.js"));
+const { readTranscriptFile } = require(path.join(compiled, "transcript-file.js"));
 const { applyProjectCatalog } = require(path.join(compiled, "projects.js"));
 const { usageCsv } = require(path.join(compiled, "usage-csv.js"));
 
@@ -180,4 +181,60 @@ test("Codex keeps equal-size requests and drops repeated cumulative counters", a
   assert.equal(merged.records, 2);
   assert.equal(merged.totalTokens, 46);
   assert.equal(merged.costUsd, 92);
+});
+
+test("growing transcripts resume at a durable byte boundary and keep partial UTF-8 lines", async (t) => {
+  const { CODEX_HOME, dataDir, writeLog } = fixture(t);
+  const dir = path.join(CODEX_HOME, "sessions");
+  const file = path.join(dir, "rollout.jsonl");
+  const row = (type, payload) => ({ type, timestamp: new Date(first).toISOString(), payload });
+  const count = (n) => row("event_msg", { type: "token_count", info: {
+    last_token_usage: { input_tokens: 10, output_tokens: 2 },
+    total_token_usage: { input_tokens: 10*n, output_tokens: 2*n },
+  }, memo: "😀" });
+  writeLog(dir, "rollout.jsonl", [
+    row("session_meta", { id: "session" }),
+    row("turn_context", { model: "dummy", cwd: "/test" }),
+    { type: "padding", filler: "0".repeat(4 * 1024 * 1024) },
+    count(1),
+  ]);
+  const size = fs.statSync(file).size;
+  const initial = await new UsageScanner({ dataDir }).readSummary(window);
+  assert.equal(initial.merged.totalTokens, 12);
+  const tail = Buffer.from(JSON.stringify(count(2)) + "\n");
+  fs.appendFileSync(file, tail.subarray(0, tail.length - 4));
+  const partial = await new UsageScanner({ dataDir }).readSummary({ ...window, refresh: true });
+  assert.equal(partial.merged.totalTokens, 12);
+  const cache = JSON.parse(fs.readFileSync(path.join(dataDir, "scan-cache.json")));
+  const saved = cache.files[file];
+  assert.equal(saved.a.offset, size);
+  fs.appendFileSync(file, tail.subarray(tail.length - 4));
+  const resumed = await readTranscriptFile(file, "codex", fs.statSync(file).size,
+    { size: saved.s, checkpoint: saved.a });
+  assert.equal(resumed.start, size);
+  assert.equal(resumed.records.length, 1);
+  assert.equal(resumed.records[0].model, "dummy");
+  const finalUsage = await new UsageScanner({ dataDir }).readSummary({ ...window, refresh: true });
+  assert.equal(finalUsage.merged.totalTokens, 24);
+  assert.equal(finalUsage.summary.buckets[0].sessionId, "session");
+  assert.equal(collapseSessionBuckets(finalUsage.summary.buckets)[0].sessionId, "");
+});
+
+test("checkpoint rejects a changed prefix and a replaced transcript", async (t) => {
+  const { CLAUDE_CONFIG_DIR, writeLog } = fixture(t);
+  const dir = path.join(CLAUDE_CONFIG_DIR, "projects");
+  const file = path.join(dir, "test.jsonl");
+  writeLog(dir, "test.jsonl", [{ marker: "old" }]);
+  const size = fs.statSync(file).size;
+  const initial = await readTranscriptFile(file, "claude", size);
+  fs.writeFileSync(file, '{"marker":"new"}\n{"more":true}\n');
+  const rewritten = await readTranscriptFile(file, "claude", fs.statSync(file).size,
+    { size, checkpoint: initial.checkpoint });
+  assert.equal(rewritten.start, 0);
+
+  fs.renameSync(file, file + ".old");
+  fs.writeFileSync(file, '{"marker":"old"}\n{"more":true}\n');
+  const replaced = await readTranscriptFile(file, "claude", fs.statSync(file).size,
+    { size, checkpoint: initial.checkpoint });
+  assert.equal(replaced.start, 0);
 });

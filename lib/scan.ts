@@ -1,8 +1,6 @@
-import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import * as NodeReadline from "node:readline";
 import { readCursorAuth } from "./cursor-auth";
 import { fetchCursorUsage } from "./cursor-api";
 import { readHermesUsage, readOpenCodeUsage } from "./database-sources";
@@ -13,9 +11,7 @@ import {
   makeWindow,
 } from "./format";
 import {
-  extractCwdFromLine,
   fallbackProjectName,
-  inferProjectPathFromTranscriptPath,
 } from "./projects";
 import {
   isIgnoredUsageModel,
@@ -40,13 +36,7 @@ import {
   type PersistedBaseScan,
   type ScanCache,
 } from "./scan-cache";
-import {
-  initialCodexScanState,
-  mightCarryUsage,
-  parseClaudeLine,
-  parseCodexLine,
-  parsePiLine,
-} from "./transcripts";
+import { readTranscriptFile } from "./transcript-file";
 import {
   CURSOR_ACCOUNT_PROJECT_PATH,
   addTotals,
@@ -189,50 +179,6 @@ async function listTranscriptFiles(
   };
   await walk(root);
   return found;
-}
-
-async function readTranscriptRecords(
-  filePath: string,
-  provider: UsageProviderKind,
-): Promise<UsageRecord[] | null> {
-  const records: UsageRecord[] = [];
-  const codexState = initialCodexScanState();
-  const sessionIdFallback = NodePath.basename(filePath, ".jsonl");
-  let projectPath = inferProjectPathFromTranscriptPath(filePath);
-  let sawTranscriptCwd = false;
-
-  try {
-    const lines = NodeReadline.createInterface({
-      input: NodeFS.createReadStream(filePath, { encoding: "utf8" }),
-      crlfDelay: Infinity,
-    });
-
-    for await (const line of lines) {
-      if (!sawTranscriptCwd) {
-        const cwd = extractCwdFromLine(line);
-        if (cwd) {
-          projectPath = cwd;
-          sawTranscriptCwd = true;
-        }
-      }
-
-      if (!mightCarryUsage(line, provider)) continue;
-      if (provider === "codex") {
-        const record = parseCodexLine(line, codexState);
-        if (record) records.push(record);
-        continue;
-      }
-
-      const record =
-        provider === "claude"
-          ? parseClaudeLine(line)
-          : parsePiLine(line, sessionIdFallback);
-      if (record) records.push(record);
-    }
-    return records.map((record) => ({ ...record, projectPath }));
-  } catch {
-    return null;
-  }
 }
 
 function mergeClaudeSnapshots(previous: UsageRecord, current: UsageRecord): UsageRecord {
@@ -605,13 +551,19 @@ export class UsageScanner {
         stats.fileHits += 1;
       } else {
         stats.fileMisses += 1;
-        const parsed = await readTranscriptRecords(file.path, provider);
+        const previous = cached?.provider === provider ? cached : undefined;
+        const parsed = await readTranscriptFile(file.path, provider, file.size, previous);
         if (parsed === null) {
           skippedFiles += 1;
           failed = true;
           continue;
         }
-        fileRecords = dedupeUsageRecords(parsed).filter(
+        const prior = parsed.start > 0 ? previous?.records ?? [] : [];
+        const cwd = parsed.checkpoint.cwd;
+        const records = prior.length && cwd && cwd !== previous?.checkpoint?.cwd
+          ? prior.map((record) => ({ ...record, projectPath: cwd }))
+          : prior;
+        fileRecords = dedupeUsageRecords([...records, ...parsed.records]).filter(
           (record) => !isIgnoredUsageModel(record.model),
         );
         this.fileCache.set(file.path, {
@@ -620,6 +572,7 @@ export class UsageScanner {
           ctimeMs: file.ctimeMs,
           provider,
           records: fileRecords,
+          checkpoint: parsed.checkpoint,
         });
         this.fileCacheDirty = true;
         stats.filesParsed += 1;
@@ -1090,12 +1043,13 @@ function aggregateBuckets(
       record.provider === "cursor"
         ? CURSOR_ACCOUNT_PROJECT_PATH
         : record.projectPath;
-    const key = `${day}\0${record.provider}\0${record.model}\0${projectPath}\0${priced.costSource}`;
+    const key = `${day}\0${record.provider}\0${record.model}\0${projectPath}\0${record.sessionId}\0${priced.costSource}`;
     let entry = map.get(key);
     if (!entry) {
       entry = {
         bucket: {
           day,
+          sessionId: record.sessionId,
           provider: record.provider,
           model: record.model,
           projectPath,
@@ -1131,9 +1085,30 @@ function aggregateBuckets(
         a.day.localeCompare(b.day) ||
         a.provider.localeCompare(b.provider) ||
         a.model.localeCompare(b.model) ||
-        a.projectPath.localeCompare(b.projectPath),
+        a.projectPath.localeCompare(b.projectPath) || a.sessionId.localeCompare(b.sessionId),
     );
   return { buckets, sessionsByDay };
+}
+
+/** Drop session IDs from dashboard host responses. The drill-down requests
+ * session buckets only for the selected project. */
+export function collapseSessionBuckets(buckets: readonly UsageBucket[]): UsageBucket[] {
+  const groups = new Map<string, UsageBucket>();
+  for (const bucket of buckets) {
+    const key = JSON.stringify([bucket.day, bucket.provider, bucket.model, bucket.projectPath, bucket.costSource]);
+    const current = groups.get(key);
+    if (!current) {
+      groups.set(key, { ...bucket, sessionId: "" });
+      continue;
+    }
+    current.totals = addTotals(current.totals, bucket.totals);
+    current.costUsd += bucket.costUsd;
+    current.cacheSavingsUsd += bucket.cacheSavingsUsd;
+    current.records += bucket.records;
+    current.unpricedRecords += bucket.unpricedRecords;
+    current.sessions += bucket.sessions;
+  }
+  return [...groups.values()];
 }
 
 export function mergeSummary(summary: UsageSummary): MergedUsage {
@@ -1166,7 +1141,7 @@ export function mergeSummary(summary: UsageSummary): MergedUsage {
   >();
   const projectAccumulator = new Map<
     string,
-    { costUsd: number; totalTokens: number; records: number }
+    { hostId?: string; projectPath: string; costUsd: number; totalTokens: number; records: number }
   >();
   const dailyAccumulator = new Map<
     string,
@@ -1221,7 +1196,10 @@ export function mergeSummary(summary: UsageSummary): MergedUsage {
     model.records += bucket.records;
     modelAccumulator.set(modelKey, model);
 
-    const project = projectAccumulator.get(bucket.projectPath) ?? {
+    const projectKey = JSON.stringify([bucket.hostId, bucket.projectPath]);
+    const project = projectAccumulator.get(projectKey) ?? {
+      hostId: bucket.hostId,
+      projectPath: bucket.projectPath,
       costUsd: 0,
       totalTokens: 0,
       records: 0,
@@ -1229,7 +1207,7 @@ export function mergeSummary(summary: UsageSummary): MergedUsage {
     project.costUsd += bucket.costUsd;
     project.totalTokens += tokens;
     project.records += bucket.records;
-    projectAccumulator.set(bucket.projectPath, project);
+    projectAccumulator.set(projectKey, project);
 
     const day = dailyAccumulator.get(bucket.day) ?? {
       costUsd: 0,
@@ -1267,6 +1245,7 @@ export function mergeSummary(summary: UsageSummary): MergedUsage {
     outputTokens;
 
   return {
+    hosts: [],
     costUsd,
     uncachedInputTokens,
     cachedInputTokens,
@@ -1300,10 +1279,11 @@ export function mergeSummary(summary: UsageSummary): MergedUsage {
       .sort(
         (a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens,
       ),
-    projects: [...projectAccumulator.entries()]
-      .map(([projectPath, totals]) => ({
+    projects: [...projectAccumulator.values()]
+      .map(({ projectPath, hostId, ...totals }) => ({
         project: fallbackProjectName(projectPath),
         projectPath,
+        ...(hostId ? { hostId } : {}),
         threadId: null,
         costUsd: totals.costUsd,
         totalTokens: totals.totalTokens,

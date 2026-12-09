@@ -34,6 +34,8 @@ export interface UsageRecord {
 
 export interface UsageBucket {
   day: string;
+  sessionId: string;
+  hostId?: string;
   provider: UsageProviderKind;
   model: string;
   projectPath: string;
@@ -47,6 +49,7 @@ export interface UsageBucket {
 }
 
 export interface UsageSource {
+  hostId?: string;
   provider: UsageProviderKind;
   path: string;
   status: "ok" | "missing" | "partial" | "failed";
@@ -92,6 +95,9 @@ export interface ModelTotals {
 }
 
 export interface ProjectTotals {
+  hostId?: string;
+  projectId?: string;
+  paths?: string[];
   project: string;
   projectPath: string;
   threadId: string | null;
@@ -111,7 +117,22 @@ export interface DailyTotals {
   >;
 }
 
+export interface UsageHost {
+  id: string;
+  name: string;
+  status: "available" | "offline" | "unavailable";
+}
+
+export interface ThreadUsage {
+  id: string;
+  name: string;
+  threadId: string | null;
+  costUsd: number;
+  totalTokens: number;
+}
+
 export interface MergedUsage {
+  hosts: UsageHost[];
   costUsd: number;
   uncachedInputTokens: number;
   cachedInputTokens: number;

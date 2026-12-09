@@ -1,3 +1,4 @@
+import type { TranscriptCheckpoint } from "./transcript-file";
 import { isValidDay } from "./format";
 import type {
   UsageBucket,
@@ -27,7 +28,7 @@ export const USAGE_SCAN_CACHE_VERSION = 8 as const;
  * v9: Hermes ACP and subagent project attribution.
  * v10: Claude request deduplication and tiered pricing.
  */
-export const USAGE_BASE_CACHE_VERSION = 11 as const;
+export const USAGE_BASE_CACHE_VERSION = 12 as const;
 
 export interface CachedFile {
   size: number;
@@ -35,6 +36,7 @@ export interface CachedFile {
   ctimeMs: number;
   provider: UsageProviderKind;
   records: UsageRecord[];
+  checkpoint?: TranscriptCheckpoint;
 }
 
 export type ScanCache = Map<string, CachedFile>;
@@ -60,6 +62,7 @@ interface SerializedFile {
   c: number;
   p: UsageProviderKind;
   r: readonly SerializedRecord[];
+  a?: TranscriptCheckpoint;
 }
 
 interface SerializedCache {
@@ -98,6 +101,7 @@ export function encodeScanCache(cache: ScanCache): SerializedCache {
       m: entry.mtimeMs,
       c: entry.ctimeMs,
       p: entry.provider,
+      a: entry.checkpoint,
       r: entry.records.map((record) => [
         record.timestampMs,
         intern(models, modelIndex, record.model),
@@ -230,10 +234,25 @@ export function decodeScanCache(document: unknown): ScanCache {
       ctimeMs: entry.c,
       provider,
       records,
+      checkpoint: isCheckpoint(entry.a, entry.s) ? entry.a : undefined,
     });
   }
 
   return cache;
+}
+
+function isCheckpoint(value: unknown, size: number): value is TranscriptCheckpoint {
+  if (typeof value !== "object" || value === null) return false;
+  const entry = value as Partial<TranscriptCheckpoint>;
+  const state = entry.codex;
+  return typeof entry.identity === "string" && typeof entry.digest === "string" &&
+    typeof entry.cwd === "string" && isNonNegativeInteger(entry.offset) && entry.offset <= size &&
+    !!state && typeof state.model === "string" && typeof state.sessionId === "string" &&
+    (state.lastCumulativeUsageSignature === null || typeof state.lastCumulativeUsageSignature === "string") &&
+    (state.lastUsageSignature === null || typeof state.lastUsageSignature === "string") &&
+    (state.lastUsageTimestampMs === null || isNonNegativeFiniteNumber(state.lastUsageTimestampMs)) &&
+    typeof state.sawSessionMeta === "boolean" && typeof state.suppressingForkCopies === "boolean" &&
+    isNonNegativeFiniteNumber(state.forkCopyAnchorMs);
 }
 
 function pathUnderRoot(path: string, root: string): boolean {
@@ -464,6 +483,7 @@ function isUsageBucket(value: unknown): value is UsageBucket {
     typeof bucket.day === "string" &&
     isValidDay(bucket.day) &&
     isProvider(bucket.provider) &&
+    typeof bucket.sessionId === "string" &&
     typeof bucket.model === "string" &&
     typeof bucket.projectPath === "string" &&
     isTokenTotals(bucket.totals) &&

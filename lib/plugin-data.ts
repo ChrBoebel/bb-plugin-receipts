@@ -24,3 +24,14 @@ export function receiptsDataPath(
 ): string {
   return NodePath.join(dataDir, fileName);
 }
+
+/** Same user directory on the same machine, without sending its path. */
+export async function machineKey(): Promise<string> {
+  const { createHash } = await import("node:crypto");
+  const { stat } = await import("node:fs/promises");
+  const home = NodeOS.homedir();
+  const identity = await stat(home);
+  return createHash("sha256").update(JSON.stringify([
+    NodeOS.hostname(), home, identity.dev, identity.ino, identity.birthtimeMs,
+  ])).digest("hex");
+}
