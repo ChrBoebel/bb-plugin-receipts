@@ -24,3 +24,8 @@ body:
     attributes:
       label: What worked, and what got in the way?
       description: Successful setups, missing features and failed attempts are all useful.
+  - type: textarea
+    id: return_usage
+    attributes:
+      label: Did you open Receipts again the following week?
+      description: If you did, what brought you back?

@@ -3,6 +3,8 @@
 Compare usage from Claude Code, Codex, Hermes Agent, OpenCode, Pi and optional
 Cursor in the Usage sidebar panel. Choose a date range, compare it with the
 previous period, or export CSV. Filter by machine and open a project to see its threads.
+Open **Weekly recap** to compare the last two completed weeks and jump to the three
+linked threads that used the most tokens.
 
 ## Cost meaning
 

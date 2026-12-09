@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4 — 2026-12-09
+
+- Open **Weekly recap** to compare the last two completed weeks and find the three linked threads with the most tokens.
+- Add Marketplace screenshots, search tags and a short demo with sample data.
+
 ## 0.1.3 — 2026-12-09
 
 - Combine usage from connected BB machines and filter by machine.

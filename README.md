@@ -1,9 +1,13 @@
 # Receipts
 
-Track token usage and costs across Claude Code, Codex, Hermes Agent, OpenCode,
-Pi and Cursor in [bb](https://github.com/get-bb/bb).
+See which coding threads use the most tokens across your [bb](https://github.com/get-bb/bb) machines.
+Receipts supports Claude Code, Codex, Hermes Agent, OpenCode, Pi and optional Cursor.
 
 Requires bb `>= 0.51.0`.
+
+[![Receipts dashboard with sample data. Play the 20-second demo.](./screenshots/machines.png)](https://github.com/ChrBoebel/bb-plugin-receipts/releases/download/v0.1.4/receipts-demo.mp4)
+
+[Watch the 20-second demo](https://github.com/ChrBoebel/bb-plugin-receipts/releases/download/v0.1.4/receipts-demo.mp4) · [See the thread view](./screenshots/threads.png)
 
 ## Install
 
@@ -39,6 +43,7 @@ bb receipts show [--days 7|30|90] [--force]
 - Select a day in the chart or table to see models and projects for that day
 - Open a project to see usage by thread. Unmatched provider sessions remain visible.
 - Filter by machine or see usage from all connected enrolled machines
+- Open **Weekly recap** to compare the last two completed weeks and see your three busiest linked threads
 - Project rows map to bb projects when possible; personal `env_*` workspaces
   link to their thread; `~/Documents/Codex/*` chats merge into **Unassociated
   Codex chats**; unmatched folders stay as their own rows

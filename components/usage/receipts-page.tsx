@@ -12,6 +12,7 @@ import {
 import { usageCsv } from "../../lib/usage-csv";
 import { PROVIDER_LABEL, ProviderMark } from "./providers";
 import { UsageChartLegend, UsageProviderChart } from "./usage-chart";
+import { WeeklyRecap } from "./weekly-recap";
 
 type UsageWindow = ReturnType<typeof makeWindow>;
 type Breakdown = "model" | "project" | "day";
@@ -46,6 +47,7 @@ export function ReceiptsPage() {
   const [day, setDay] = useState("");
   const [provider, setProvider] = useState<UsageProviderKind | "">("");
   const [compare, setCompare] = useState(false);
+  const [recap, setRecap] = useState(false);
   const [refresh, setRefresh] = useState<Refresh>({ id: 0, mode: "refresh" });
   const handledRefresh = useRef(0);
 
@@ -197,6 +199,8 @@ export function ReceiptsPage() {
               apply={(range) => { setCustom(range); resetFilters(); }} />
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button type="button" className="receipt-control" aria-expanded={recap} aria-controls="receipts-weekly"
+              onClick={() => setRecap(!recap)}>Weekly recap</button>
             <button type="button" className="receipt-control" aria-pressed={compare}
               onClick={() => { setComparison(null); setCompare(!compare); }}>
               Compare
@@ -210,6 +214,10 @@ export function ReceiptsPage() {
             </button>
           </div>
         </header>
+        <div id="receipts-weekly" hidden={!recap}>
+          {recap && <WeeklyRecap key={JSON.stringify([timeZone, hostId, todayVersion, refresh.id])}
+            timeZone={timeZone} hostId={hostId} />}
+        </div>
 
         {error && <p role="status" className="text-sm text-destructive">Refresh failed. <button
           type="button" className="underline" onClick={() => refreshUsage("refresh")}>Retry</button></p>}

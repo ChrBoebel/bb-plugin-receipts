@@ -9,7 +9,7 @@ const { test, after } = require("node:test");
 const compiled = fs.mkdtempSync(path.join(os.tmpdir(), "receipts-ts-"));
 after(() => fs.rmSync(compiled, { recursive: true, force: true }));
 execFileSync(process.execPath, [
-  require.resolve("typescript/bin/tsc"), "lib/scan.ts", "lib/usage-csv.ts",
+  require.resolve("typescript/bin/tsc"), "lib/scan.ts", "lib/usage-csv.ts", "lib/weekly-recap.ts",
   "--outDir", compiled, "--module", "commonjs", "--moduleResolution", "node",
   "--target", "ES2022", "--types", "node", "--strict",
 ], { stdio: "inherit" });
@@ -18,6 +18,8 @@ const { collapseSessionBuckets, UsageScanner } = require(path.join(compiled, "sc
 const { readTranscriptFile } = require(path.join(compiled, "transcript-file.js"));
 const { applyProjectCatalog } = require(path.join(compiled, "projects.js"));
 const { usageCsv } = require(path.join(compiled, "usage-csv.js"));
+
+const { recapWindows, topRecapThreads } = require(path.join(compiled, "weekly-recap.js"));
 
 const window = { sinceDay: "2026-12-07", untilDay: "2026-12-08", timeZone: "Europe/Berlin" };
 const first = Date.parse("2026-12-07T10:00:00Z");
@@ -237,4 +239,21 @@ test("checkpoint rejects a changed prefix and a replaced transcript", async (t) 
   const replaced = await readTranscriptFile(file, "claude", fs.statSync(file).size,
     { size, checkpoint: initial.checkpoint });
   assert.equal(replaced.start, 0);
+});
+
+test("weekly recap uses the last two complete weeks in the requested time zone", () => {
+  const now = new Date("2026-03-29T22:30:00Z");
+  const { week, previous } = recapWindows(now, "Europe/Berlin");
+  assert.deepEqual(week, { sinceDay: "2026-03-23", untilDay: "2026-03-29", timeZone: "Europe/Berlin" });
+  assert.equal(previous.sinceDay, "2026-03-16");
+  assert.equal(previous.untilDay, "2026-03-22");
+  assert.equal(recapWindows(now, "America/New_York").week.untilDay, "2026-03-22");
+});
+
+test("weekly recap counts a linked thread across machines and ranks the top three by tokens", () => {
+  const row = (id, totalTokens, threadId = id) => ({ id, name: id, threadId, totalTokens, costUsd: 0 });
+  assert.deepEqual(topRecapThreads([
+    [row("joined", 40), row("a", 70), row("b", 50), row("unlinked", 200, null)],
+    [row("joined", 65), row("c", 30)],
+  ]).map(({ id, totalTokens }) => [id, totalTokens]), [["joined", 105], ["a", 70], ["b", 50]]);
 });

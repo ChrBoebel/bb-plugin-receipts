@@ -4,12 +4,13 @@ import { z } from "zod";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { makeWindow } from "./lib/format";
-import { hostContract, usageInputFields, validRange } from "./lib/host-contract";
+import { hostContract, timeZoneSchema, usageInputFields, validRange } from "./lib/host-contract";
 import { machineKey, RECEIPTS_DATA_DIR } from "./lib/plugin-data";
 import { applyProjectCatalog, catalogFromBbProjects, environmentIdFromProjectRow, finalizeProjectRows } from "./lib/projects";
 import { mergedUsageSchema, threadUsageSchema } from "./lib/rpc-schema";
 import { mergeSummary, UsageScanner, type ReadSummaryOptions } from "./lib/scan";
 import { resolveThreadUsage } from "./lib/thread-usage";
+import { recapWindows, topRecapThreads } from "./lib/weekly-recap";
 import type { MergedUsage, UsageBucket, UsageHost, UsageSummary } from "./lib/types";
 
 const RECEIPTS_COMMAND = "bb receipts show [--days 7|30|90] [--force]";
@@ -20,6 +21,17 @@ export const rpcContract = defineRpcContract({
   getUsage: {
     input: z.object(scopeFields).strict().refine(validRange, "Choose up to 90 days"),
     output: mergedUsageSchema,
+  },
+  getWeeklyRecap: {
+    input: z.object({ timeZone: timeZoneSchema, hostId: scopeFields.hostId }).strict(),
+    output: z.object({
+      sinceDay: z.string(),
+      untilDay: z.string(),
+      totalTokens: z.number(),
+      previousTokens: z.number(),
+      incomplete: z.boolean(),
+      threads: z.array(threadUsageSchema),
+    }).strict(),
   },
   getThreads: {
     input: z.object({
@@ -143,10 +155,10 @@ export default async function plugin(bb: BbPluginApi) {
     return { ...merged, projects: finalizeProjectRows(projects, merged.costUsd) };
   }
 
-  async function readUsage(input: ReadSummaryOptions & { hostId?: string }): Promise<{
+  async function readUsage(input: ReadSummaryOptions & { hostId?: string; includeSessions?: boolean; resolveProjectNames?: boolean }): Promise<{
     merged: MergedUsage; buckets: UsageBucket[];
   }> {
-    const { hostId, ...window } = input;
+    const { hostId, includeSessions, resolveProjectNames = true, ...window } = input;
     const [listed, localKey, localId] = await Promise.all([
       bb.sdk.hosts.list({ type: "persistent" }).catch(() => null),
       identity,
@@ -173,6 +185,7 @@ export default async function plugin(bb: BbPluginApi) {
           try {
             const response = await hostClient.call("readUsage", {
               ...window, ...(localKey ? { excludeMachineKey: localKey } : {}),
+              ...(includeSessions ? { includeSessions } : {}),
             }, { hostId: host.id, timeoutMs: 50_000 });
             if (response.summary) return { host, key: response.machineKey, summary: response.summary };
             if (hostId === host.id) {
@@ -212,16 +225,42 @@ export default async function plugin(bb: BbPluginApi) {
       scanDurationMs: Math.max(0, ...summaries.map(({ summary }) => summary.scanDurationMs)),
       sessions: summaries.reduce((count, { summary }) => count + summary.sessions, 0),
     };
-    const merged = await resolveProjects({
+    const usage = {
       ...mergeSummary(summary), hosts,
       ...(local ? { cache: local.merged.cache } : {}),
-    }, localId);
+    };
+    const merged = resolveProjectNames ? await resolveProjects(usage, localId) : usage;
     return { merged, buckets };
   }
 
   bb.rpc.register(rpcContract, {
     async getUsage(input) {
       return (await readUsage(input)).merged;
+    },
+    async getWeeklyRecap({ timeZone, hostId }) {
+      const { week, previous } = recapWindows(new Date(), timeZone);
+      const [current, earlier] = await Promise.all([
+        readUsage({ ...week, hostId, includeSessions: true }),
+        readUsage({ ...previous, hostId, resolveProjectNames: false }),
+      ]);
+      const threads = [];
+      const projects = current.merged.projects.filter((project) => project.totalTokens > 0);
+      for (let offset = 0; offset < projects.length; offset += 3) {
+        const batch = await Promise.all(projects.slice(offset, offset + 3)
+          .map((project) => resolveThreadUsage(bb, current.buckets, project)));
+        threads.push(...batch);
+      }
+      const incomplete = [current.merged, earlier.merged].some(({ hosts, sources }) =>
+        hosts.some((host) => (!hostId || host.id === hostId) && host.status !== "available") ||
+        sources.some((source) => source.status === "failed" || source.status === "partial"));
+      return {
+        sinceDay: week.sinceDay,
+        untilDay: week.untilDay,
+        totalTokens: current.merged.totalTokens,
+        previousTokens: earlier.merged.totalTokens,
+        incomplete,
+        threads: topRecapThreads(threads),
+      };
     },
     async getThreads({ projectPath, projectHostId, hostId: _host, ...input }) {
       const { merged, buckets } = await readUsage({ ...input, hostId: projectHostId });

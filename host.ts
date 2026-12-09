@@ -21,7 +21,7 @@ export default experimental_defineHostEntry({
         .map((source) => ({ ...source, path: "" }));
       const paths = input.projectPaths ? new Set(input.projectPaths) : null;
       const buckets = paths ? summary.buckets.filter((bucket) => paths.has(bucket.projectPath))
-        : collapseSessionBuckets(summary.buckets);
+        : input.includeSessions ? summary.buckets : collapseSessionBuckets(summary.buckets);
       return { machineKey: key, summary: { ...summary, buckets, sources } };
     },
   },

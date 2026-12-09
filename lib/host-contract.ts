@@ -4,12 +4,12 @@ import { inclusiveDayCount, isValidDay, isValidTimeZone } from "./format";
 import { providerKind, usagePricingSchema, usageSourceSchema } from "./rpc-schema";
 
 const day = z.string().refine(isValidDay, "Invalid date");
-const zone = z.string().min(1).max(100).refine(isValidTimeZone, "Invalid time zone");
+export const timeZoneSchema = z.string().min(1).max(100).refine(isValidTimeZone, "Invalid time zone");
 
 export const usageInputFields = {
   sinceDay: day,
   untilDay: day,
-  timeZone: zone,
+  timeZone: timeZoneSchema,
   provider: providerKind.optional(),
   force: z.boolean().optional(),
   refresh: z.boolean().optional(),
@@ -40,7 +40,7 @@ export const hostSummarySchema = z.object({
     sessions: z.number().int(),
   }).strict()),
   readAt: z.string(),
-  timeZone: zone,
+  timeZone: timeZoneSchema,
   sinceDay: day,
   untilDay: day,
   sources: z.array(usageSourceSchema),
@@ -54,6 +54,7 @@ export const hostContract = defineRpcContract({
     input: z.object({
       ...usageInputFields,
       excludeMachineKey: z.string().optional(),
+      includeSessions: z.boolean().optional(),
       projectPaths: z.array(z.string().max(16384)).max(1000).optional(),
     }).strict().refine(validRange),
     output: z.object({
